@@ -1,0 +1,12 @@
+[Unit]
+Description=Attach 24 GiB local SSD loop device for bcachefs metadata & cache tier
+Before=ublk-gdrive-zoned.service local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash -c 'mkdir -p /var/lib/bcachefs-local; [ -f /var/lib/bcachefs-local/meta-cache.img ] || fallocate -l 24G /var/lib/bcachefs-local/meta-cache.img; losetup -j /var/lib/bcachefs-local/meta-cache.img | grep -q /dev/loop0 || losetup --direct-io=on /dev/loop0 /var/lib/bcachefs-local/meta-cache.img'
+ExecStop=/bin/bash -c 'losetup -d /dev/loop0 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

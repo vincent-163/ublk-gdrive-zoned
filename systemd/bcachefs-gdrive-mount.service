@@ -1,0 +1,17 @@
+[Unit]
+Description=Mount bcachefs hybrid pool (local SSD + encrypted Google Drive Zoned) at /mnt/gdrive
+After=bcachefs-local-loop.service ublk-gdrive-zoned.service
+Requires=bcachefs-local-loop.service ublk-gdrive-zoned.service
+BindsTo=ublk-gdrive-zoned.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=120
+TimeoutStopSec=120
+ExecStart=/bin/bash -c 'mkdir -p /mnt/gdrive; mountpoint -q /mnt/gdrive || mount -t bcachefs /dev/loop0:/dev/ublkb0 /mnt/gdrive'
+ExecStartPost=/bin/bash -c 'for d in /sys/class/bdi/bcachefs-*; do [ -d "$d" ] || continue; echo 1 > "$d/strict_limit" 2>/dev/null || true; echo 40 > "$d/max_ratio" 2>/dev/null || true; done'
+ExecStop=/bin/bash -c 'if mountpoint -q /mnt/gdrive; then sync -f /mnt/gdrive; umount /mnt/gdrive; fi'
+
+[Install]
+WantedBy=multi-user.target

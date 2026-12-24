@@ -1,0 +1,231 @@
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const SECTOR_SIZE: u64 = 512;
+pub const LOGICAL_BLOCK_SIZE: u64 = 4096;
+pub const DEFAULT_ZONE_SIZE_MIB: u64 = 256;
+
+#[derive(Parser, Debug)]
+#[command(name = "ublk-gdrive-zoned", about = "Encrypted Google Drive HM-SMR Zoned Block Device (ublk)")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Initialize state directory, mandatory 256-bit encryption key, and zone table
+    Init {
+        /// Local state directory (SQLite DB, conventional zones, staging, read cache)
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+
+        /// Path to mandatory 32-byte encryption master key (created with 0600 if absent)
+        #[arg(long, default_value = "/etc/ublk-gdrive-zoned/master.key")]
+        key_file: PathBuf,
+
+        /// Zone size in MiB (must be power of 2, default 256)
+        #[arg(long, default_value_t = DEFAULT_ZONE_SIZE_MIB)]
+        zone_size_mib: u64,
+
+        /// Total number of zones (e.g. 400 = 100 GiB, 114688 = 28 TiB)
+        #[arg(long, default_value_t = 400)]
+        nr_zones: u32,
+
+        /// Number of leading conventional zones stored on local SSD (sb/journal/metadata)
+        #[arg(long, default_value_t = 8)]
+        conv_zones: u32,
+
+        /// Max simultaneously open SWR zones
+        #[arg(long, default_value_t = 16)]
+        max_open_zones: u32,
+
+        /// Max simultaneously active (open + closed) SWR zones
+        #[arg(long, default_value_t = 32)]
+        max_active_zones: u32,
+
+        /// Path to rclone.conf containing Google Drive OAuth credentials
+        #[arg(long, default_value = "/root/.config/rclone/rclone.conf")]
+        rclone_conf: PathBuf,
+
+        /// Remote section name inside rclone.conf
+        #[arg(long, default_value = "gdrive")]
+        rclone_remote: String,
+
+        /// Root folder name on Google Drive where encrypted zones are stored
+        #[arg(long, default_value = "bcachefs-zoned-store")]
+        remote_folder: String,
+
+        /// Rolling 24h upload quota limit in GiB (hard GDrive cap is 750 GiB)
+        #[arg(long, default_value_t = 700.0)]
+        daily_upload_limit_gib: f64,
+
+        /// Optional steady-state upload bandwidth cap in MiB/s (0 = unlimited within daily quota)
+        #[arg(long, default_value_t = 0.0)]
+        max_upload_mibs: f64,
+
+        /// Minimum milliseconds between new Google Drive file creations
+        #[arg(long, default_value_t = 400)]
+        min_create_interval_ms: u64,
+
+        /// Max local SSD staging capacity in GiB before applying backpressure to new SWR zones
+        #[arg(long, default_value_t = 12.0)]
+        max_staging_gib: f64,
+
+        /// Max local SSD read cache capacity in GiB
+        #[arg(long, default_value_t = 4.0)]
+        read_cache_gib: f64,
+
+        /// Read-ahead fetch alignment chunk size in KiB (must be multiple of 64 KiB)
+        #[arg(long, default_value_t = 1024)]
+        read_chunk_kib: u64,
+
+        /// Bounded in-RAM sliding prefetch buffer for BBR adaptive sequential cold reads (MiB)
+        #[arg(long, default_value_t = 128)]
+        prefetch_ram_mib: usize,
+    },
+
+    /// Start the ublk zoned block device daemon
+    Serve {
+        /// Local state directory initialized by `init`
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+
+        /// Requested ublk device id (-1 = auto)
+        #[arg(long, default_value_t = -1)]
+        dev_id: i32,
+
+        /// Queue depth per hardware queue
+        #[arg(long, default_value_t = 64)]
+        queue_depth: u16,
+
+        /// Path to write periodic JSON telemetry
+        #[arg(long, default_value = "/run/ublk-gdrive-zoned-status.json")]
+        status_file: PathBuf,
+
+        /// Override daily upload quota limit (GiB) at runtime
+        #[arg(long)]
+        daily_upload_limit_gib: Option<f64>,
+
+        /// Override max upload speed (MiB/s) at runtime
+        #[arg(long)]
+        max_upload_mibs: Option<f64>,
+
+        /// Block device IO timeout in milliseconds (set via sysfs)
+        #[arg(long, default_value_t = 300_000)]
+        io_timeout_ms: u64,
+    },
+
+    /// Show current local zone states, upload quota usage, and pending queues
+    Status {
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+    },
+
+    /// Drop local LRU read cache (useful for forcing cold Range GET reads from Google Drive)
+    DropCache {
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+    },
+
+    /// Wait until all pending SWR uploads and deletes have completed on Google Drive
+    Drain {
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+        #[arg(long, default_value_t = 600)]
+        timeout_secs: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub zone_size_mib: u64,
+    pub nr_zones: u32,
+    pub conv_zones: u32,
+    pub max_open_zones: u32,
+    pub max_active_zones: u32,
+    pub key_file: PathBuf,
+    pub rclone_conf: PathBuf,
+    pub rclone_remote: String,
+    pub remote_folder: String,
+    pub daily_upload_limit_gib: f64,
+    pub max_upload_mibs: f64,
+    pub min_create_interval_ms: u64,
+    pub max_staging_gib: f64,
+    pub read_cache_gib: f64,
+    pub read_chunk_kib: u64,
+    #[serde(default = "default_prefetch_ram_mib")]
+    pub prefetch_ram_mib: usize,
+}
+
+fn default_prefetch_ram_mib() -> usize {
+    128
+}
+
+impl DaemonConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.zone_size_mib == 0 || !self.zone_size_mib.is_power_of_two() {
+            bail!("zone_size_mib ({}) must be a power of 2", self.zone_size_mib);
+        }
+        if self.conv_zones == 0 || self.conv_zones >= self.nr_zones {
+            bail!(
+                "conv_zones ({}) must be >= 1 and < nr_zones ({})",
+                self.conv_zones,
+                self.nr_zones
+            );
+        }
+        if self.max_open_zones == 0 || self.max_open_zones > self.nr_zones {
+            bail!("invalid max_open_zones {}", self.max_open_zones);
+        }
+        if self.max_active_zones < self.max_open_zones || self.max_active_zones > self.nr_zones {
+            bail!("invalid max_active_zones {}", self.max_active_zones);
+        }
+        if self.daily_upload_limit_gib <= 0.0 || self.daily_upload_limit_gib > 745.0 {
+            bail!(
+                "daily_upload_limit_gib ({}) must be in (0, 745] to stay under GDrive's 750 GiB/24h hard limit",
+                self.daily_upload_limit_gib
+            );
+        }
+        if self.read_chunk_kib == 0 || self.read_chunk_kib % 64 != 0 {
+            bail!("read_chunk_kib ({}) must be a positive multiple of 64 KiB", self.read_chunk_kib);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn zone_size_bytes(&self) -> u64 {
+        self.zone_size_mib * 1024 * 1024
+    }
+
+    #[inline]
+    pub fn zone_sectors(&self) -> u64 {
+        self.zone_size_bytes() / SECTOR_SIZE
+    }
+
+    #[inline]
+    pub fn dev_sectors(&self) -> u64 {
+        (self.nr_zones as u64) * self.zone_sectors()
+    }
+
+    #[inline]
+    pub fn daily_upload_limit_bytes(&self) -> u64 {
+        (self.daily_upload_limit_gib * 1024.0 * 1024.0 * 1024.0) as u64
+    }
+
+    #[inline]
+    pub fn max_staging_bytes(&self) -> u64 {
+        (self.max_staging_gib * 1024.0 * 1024.0 * 1024.0) as u64
+    }
+
+    #[inline]
+    pub fn read_cache_bytes(&self) -> u64 {
+        (self.read_cache_gib * 1024.0 * 1024.0 * 1024.0) as u64
+    }
+
+    #[inline]
+    pub fn read_chunk_bytes(&self) -> usize {
+        (self.read_chunk_kib * 1024) as usize
+    }
+}

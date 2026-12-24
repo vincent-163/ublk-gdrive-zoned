@@ -1,0 +1,49 @@
+From: vincent-163
+Subject: [PATCH] ublk_drv: fix multi-chunk ublk_report_zones() for nr_zones > 8192
+
+When a zoned ublk device has more than 8192 zones (for example, a 28 TiB
+virtual HM-SMR device with 114,688 x 256 MiB zones) and max_io_buf_bytes is
+512 KiB (8192 x 64-byte struct blk_zone entries per REPORT_ZONES chunk),
+ublk_report_zones() has two bugs in multi-chunk iteration:
+
+1. blk_rq_map_kern() mapped the full `buffer_length` instead of
+   `zones_in_request * sizeof(struct blk_zone)`. On the final tail chunk
+   when `nr_zones` is not a multiple of 8192, the userspace server fills
+   only `zones_in_request` entries while the kernel expects the full
+   `buffer_length`, returning EIO.
+2. disk_report_zone() was passed the chunk-local index `i` instead of the
+   cumulative `done_zones`. On chunk 2+, this overwrote the block layer's
+   `zones_cond[0..]` entries (corrupting leading conventional zones into
+   sequential-write-required zones).
+
+Fix both by mapping `zones_in_request * sizeof(struct blk_zone)` and passing
+`done_zones` to `disk_report_zone()`.
+
+---
+ drivers/block/ublk_drv.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/block/ublk_drv.c b/drivers/block/ublk_drv.c
+index 000000000000..111111111111 100644
+--- a/drivers/block/ublk_drv.c
++++ b/drivers/block/ublk_drv.c
+@@ -668,7 +668,7 @@ static int ublk_report_zones(struct gendisk *disk, sector_t sector,
+ 		if (ret)
+ 			goto free_req;
+ 
+-		ret = blk_rq_map_kern(req, buffer, buffer_length, GFP_KERNEL);
++		ret = blk_rq_map_kern(req, buffer, zones_in_request * sizeof(struct blk_zone), GFP_KERNEL);
+ 		if (ret)
+ 			goto erase_desc;
+ 
+@@ -688,7 +688,7 @@ static int ublk_report_zones(struct gendisk *disk, sector_t sector,
+ 			if (!zone->len)
+ 				break;
+ 
+-			ret = disk_report_zone(disk, zone, i, args);
++			ret = disk_report_zone(disk, zone, done_zones, args);
+ 			if (ret)
+ 				goto out;
+ 
+-- 
+2.47.0

@@ -1,0 +1,711 @@
+use crate::crypto::{MasterKey, CRYPTO_CHUNK_CIPHER, CRYPTO_CHUNK_PLAIN};
+use crate::state::StateStore;
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
+use md5::{Digest, Md5};
+use reqwest::{header, Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
+
+const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// Resumable upload chunk size: 16 MiB (must be a multiple of 256 KiB per Google Drive API spec).
+const UPLOAD_CHUNK_SIZE: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct RcloneTokenJson {
+    access_token: String,
+    #[serde(default)]
+    token_type: String,
+    refresh_token: String,
+    expiry: String,
+}
+
+#[derive(Debug, Clone)]
+struct OAuthCreds {
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    access_token: String,
+    expiry: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenRefreshResp {
+    access_token: String,
+    expires_in: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveFileList {
+    files: Vec<DriveFileEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveFileEntry {
+    pub id: String,
+    #[allow(dead_code)]
+    pub name: String,
+    #[serde(default)]
+    pub md5_checksum: Option<String>,
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadedObject {
+    pub file_id: String,
+    pub md5_hex: String,
+    pub encrypted_size: u64,
+}
+
+pub struct GDriveClient {
+    http: Client,
+    oauth: Mutex<OAuthCreds>,
+    folder_ids: Mutex<HashMap<String, String>>,
+    create_gate: Mutex<Instant>,
+    min_create_interval: Duration,
+    root_folder_name: String,
+    state: Arc<StateStore>,
+}
+
+impl GDriveClient {
+    pub fn from_rclone_conf(
+        rclone_conf: &Path,
+        remote_name: &str,
+        root_folder_name: &str,
+        min_create_interval_ms: u64,
+        state: Arc<StateStore>,
+    ) -> Result<Self> {
+        let creds = parse_rclone_section(rclone_conf, remote_name)?;
+        let http = Client::builder()
+            .pool_max_idle_per_host(32)
+            .tcp_keepalive(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(180))
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .build()?;
+
+        Ok(Self {
+            http,
+            oauth: Mutex::new(creds),
+            folder_ids: Mutex::new(HashMap::new()),
+            create_gate: Mutex::new(Instant::now() - Duration::from_secs(10)),
+            min_create_interval: Duration::from_millis(min_create_interval_ms),
+            root_folder_name: root_folder_name.to_string(),
+            state,
+        })
+    }
+
+    async fn bearer_token(&self) -> Result<String> {
+        let mut guard = self.oauth.lock().await;
+        let now = Utc::now();
+        if guard.expiry > now + chrono::Duration::seconds(120) && !guard.access_token.is_empty() {
+            return Ok(guard.access_token.clone());
+        }
+        debug!("refreshing Google Drive OAuth2 access token");
+        let resp = self
+            .http
+            .post(OAUTH_TOKEN_URL)
+            .form(&[
+                ("client_id", guard.client_id.as_str()),
+                ("client_secret", guard.client_secret.as_str()),
+                ("refresh_token", guard.refresh_token.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await
+            .context("OAuth2 token refresh request failed")?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("OAuth2 refresh failed ({st}): {body}");
+        }
+        let parsed: TokenRefreshResp = resp.json().await?;
+        guard.access_token = parsed.access_token.clone();
+        guard.expiry = Utc::now() + chrono::Duration::seconds(parsed.expires_in);
+        Ok(guard.access_token.clone())
+    }
+
+    async fn invalidate_token(&self) {
+        let mut guard = self.oauth.lock().await;
+        guard.expiry = DateTime::<Utc>::from_timestamp(0, 0).unwrap();
+    }
+
+    async fn pace_create(&self) {
+        let mut last = self.create_gate.lock().await;
+        let elapsed = last.elapsed();
+        if elapsed < self.min_create_interval {
+            tokio::time::sleep(self.min_create_interval - elapsed).await;
+        }
+        *last = Instant::now();
+    }
+
+    /// Ensure root folder + `zones/` + `conv/` + `meta/` exist on Google Drive.
+    pub async fn ensure_layout(&self) -> Result<String> {
+        let root_id = self.ensure_folder(None, &self.root_folder_name).await?;
+        let _ = self.ensure_folder(Some(&root_id), "zones").await?;
+        let _ = self.ensure_folder(Some(&root_id), "conv").await?;
+        let _ = self.ensure_folder(Some(&root_id), "meta").await?;
+        Ok(root_id)
+    }
+
+    pub async fn ensure_zone_bucket_folder(&self, zone_id: u32) -> Result<String> {
+        let root_id = self.ensure_folder(None, &self.root_folder_name).await?;
+        let zones_id = self.ensure_folder(Some(&root_id), "zones").await?;
+        let bucket = format!("{:02x}", (zone_id >> 8) & 0xff);
+        self.ensure_folder(Some(&zones_id), &bucket).await
+    }
+
+    pub async fn ensure_conv_folder(&self) -> Result<String> {
+        let root_id = self.ensure_folder(None, &self.root_folder_name).await?;
+        self.ensure_folder(Some(&root_id), "conv").await
+    }
+
+    pub async fn ensure_meta_folder(&self) -> Result<String> {
+        let root_id = self.ensure_folder(None, &self.root_folder_name).await?;
+        self.ensure_folder(Some(&root_id), "meta").await
+    }
+
+    async fn ensure_folder(&self, parent_id: Option<&str>, name: &str) -> Result<String> {
+        let cache_key = format!("folder:{}:{}", parent_id.unwrap_or("root"), name);
+        {
+            let map = self.folder_ids.lock().await;
+            if let Some(id) = map.get(&cache_key) {
+                return Ok(id.clone());
+            }
+        }
+        if let Some(cached) = self.state.kv_get(&cache_key)? {
+            let mut map = self.folder_ids.lock().await;
+            map.insert(cache_key, cached.clone());
+            return Ok(cached);
+        }
+
+        // Query existing folder
+        let parent_expr = match parent_id {
+            Some(pid) => format!("'{pid}' in parents"),
+            None => "'root' in parents".to_string(),
+        };
+        let q = format!(
+            "mimeType='application/vnd.google-apps.folder' and name='{}' and {} and trashed=false",
+            name.replace('\'', "\\'"),
+            parent_expr
+        );
+
+        let found_id = self
+            .with_retry("find_folder", || {
+                let q = q.clone();
+                async move {
+                    let token = self.bearer_token().await?;
+                    let resp = self
+                        .http
+                        .get(format!("{DRIVE_API_BASE}/files"))
+                        .bearer_auth(&token)
+                        .query(&[
+                            ("q", q.as_str()),
+                            ("fields", "files(id,name)"),
+                            ("pageSize", "5"),
+                        ])
+                        .send()
+                        .await?;
+                    let resp = self.check_status(resp).await?;
+                    let list: DriveFileList = resp.json().await?;
+                    Ok(list.files.into_iter().next().map(|f| f.id))
+                }
+            })
+            .await?;
+
+        let folder_id = if let Some(id) = found_id {
+            id
+        } else {
+            self.pace_create().await;
+            let mut meta = serde_json::json!({
+                "name": name,
+                "mimeType": "application/vnd.google-apps.folder",
+            });
+            if let Some(pid) = parent_id {
+                meta["parents"] = serde_json::json!([pid]);
+            }
+            self.with_retry("create_folder", || {
+                let meta = meta.clone();
+                async move {
+                    let token = self.bearer_token().await?;
+                    let resp = self
+                        .http
+                        .post(format!("{DRIVE_API_BASE}/files"))
+                        .bearer_auth(&token)
+                        .query(&[("fields", "id,name")])
+                        .json(&meta)
+                        .send()
+                        .await?;
+                    let resp = self.check_status(resp).await?;
+                    let entry: DriveFileEntry = resp.json().await?;
+                    Ok(entry.id)
+                }
+            })
+            .await?
+        };
+
+        self.state.kv_set(&cache_key, &folder_id)?;
+        let mut map = self.folder_ids.lock().await;
+        map.insert(cache_key, folder_id.clone());
+        Ok(folder_id)
+    }
+
+    /// Encrypt a local staging file on-the-fly with mandatory AES-256-GCM chunked AEAD
+    /// and upload it via Google Drive Resumable Upload, verifying returned MD5 & size.
+    pub async fn upload_encrypted_zone(
+        &self,
+        staging_path: &Path,
+        zone_id: u32,
+        generation: u64,
+        is_conv: bool,
+        valid_bytes: u64,
+        master_key: &MasterKey,
+        max_upload_mibs: f64,
+        existing_file_id_for_update: Option<&str>,
+    ) -> Result<UploadedObject> {
+        let num_chunks = valid_bytes.div_ceil(CRYPTO_CHUNK_PLAIN as u64);
+        let encrypted_total = num_chunks * (CRYPTO_CHUNK_CIPHER as u64);
+        if encrypted_total == 0 {
+            bail!("refusing to upload 0-byte zone {zone_id}");
+        }
+
+        let parent_id = if is_conv {
+            self.ensure_conv_folder().await?
+        } else {
+            self.ensure_zone_bucket_folder(zone_id).await?
+        };
+        let remote_name = if is_conv {
+            format!("conv_{zone_id:06x}.enc")
+        } else {
+            format!("z_{zone_id:06x}_{generation:016x}.enc")
+        };
+
+        // Initiate resumable upload session
+        if existing_file_id_for_update.is_none() {
+            self.pace_create().await;
+        }
+        let upload_uri = self
+            .with_retry("init_resumable", || {
+                let parent_id = parent_id.clone();
+                let remote_name = remote_name.clone();
+                let existing = existing_file_id_for_update.map(|s| s.to_string());
+                async move {
+                    let token = self.bearer_token().await?;
+                    let req = if let Some(fid) = existing {
+                        let meta = serde_json::json!({ "name": remote_name });
+                        self.http
+                            .patch(format!("{DRIVE_UPLOAD_BASE}/{fid}"))
+                            .bearer_auth(&token)
+                            .query(&[
+                                ("uploadType", "resumable"),
+                                ("fields", "id,name,md5Checksum,size"),
+                            ])
+                            .header("X-Upload-Content-Type", "application/octet-stream")
+                            .header("X-Upload-Content-Length", encrypted_total.to_string())
+                            .json(&meta)
+                    } else {
+                        let meta = serde_json::json!({
+                            "name": remote_name,
+                            "parents": [parent_id],
+                        });
+                        self.http
+                            .post(DRIVE_UPLOAD_BASE)
+                            .bearer_auth(&token)
+                            .query(&[
+                                ("uploadType", "resumable"),
+                                ("fields", "id,name,md5Checksum,size"),
+                            ])
+                            .header("X-Upload-Content-Type", "application/octet-stream")
+                            .header("X-Upload-Content-Length", encrypted_total.to_string())
+                            .json(&meta)
+                    };
+                    let resp = req.send().await?;
+                    let resp = self.check_status(resp).await?;
+                    let loc = resp
+                        .headers()
+                        .get(header::LOCATION)
+                        .ok_or_else(|| anyhow!("resumable upload missing Location header"))?
+                        .to_str()?
+                        .to_string();
+                    Ok(loc)
+                }
+            })
+            .await?;
+
+        // Stream encrypted chunks in UPLOAD_CHUNK_SIZE (16 MiB) resumable HTTP PUT slices
+        let zone_cipher = master_key.zone_cipher(is_conv, zone_id, generation);
+        let mut md5 = Md5::new();
+        let mut src = File::open(staging_path)
+            .with_context(|| format!("failed to open staging file {}", staging_path.display()))?;
+        let file_len = src.metadata()?.len();
+
+        let mut plain_buf = vec![0u8; CRYPTO_CHUNK_PLAIN];
+        let mut pending_ct = Vec::with_capacity(UPLOAD_CHUNK_SIZE + CRYPTO_CHUNK_CIPHER);
+        let mut next_chunk_idx: u64 = 0;
+        let mut sent_offset: u64 = 0;
+        let mut final_entry: Option<DriveFileEntry> = None;
+
+        while sent_offset < encrypted_total {
+            // Fill pending_ct up to UPLOAD_CHUNK_SIZE (or remaining bytes)
+            while pending_ct.len() < UPLOAD_CHUNK_SIZE && next_chunk_idx < num_chunks {
+                let plain_off = next_chunk_idx * (CRYPTO_CHUNK_PLAIN as u64);
+                plain_buf.fill(0);
+                if plain_off < file_len {
+                    let to_read = ((file_len - plain_off) as usize).min(CRYPTO_CHUNK_PLAIN);
+                    src.seek(SeekFrom::Start(plain_off))?;
+                    src.read_exact(&mut plain_buf[..to_read])?;
+                }
+                zone_cipher.encrypt_chunk(next_chunk_idx as u32, &plain_buf, &mut pending_ct)?;
+                next_chunk_idx += 1;
+            }
+
+            let is_last = next_chunk_idx >= num_chunks && pending_ct.len() <= UPLOAD_CHUNK_SIZE;
+            let send_len = if is_last {
+                pending_ct.len()
+            } else {
+                // Must be multiple of 256 KiB for non-final chunks
+                UPLOAD_CHUNK_SIZE
+            };
+            let slice: Vec<u8> = pending_ct.drain(..send_len).collect();
+            md5.update(&slice);
+
+            let range_start = sent_offset;
+            let range_end = sent_offset + (slice.len() as u64) - 1;
+            let content_range = format!("bytes {range_start}-{range_end}/{encrypted_total}");
+
+            let t0 = Instant::now();
+            let entry = self
+                .with_retry("put_resumable_chunk", || {
+                    let uri = upload_uri.clone();
+                    let cr = content_range.clone();
+                    let body = slice.clone();
+                    async move {
+                        let resp = self
+                            .http
+                            .put(&uri)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(header::CONTENT_RANGE, &cr)
+                            .header(header::CONTENT_LENGTH, body.len())
+                            .body(body)
+                            .send()
+                            .await?;
+                        let st = resp.status();
+                        if st == StatusCode::PERMANENT_REDIRECT || st.as_u16() == 308 {
+                            return Ok(None);
+                        }
+                        let resp = self.check_status(resp).await?;
+                        let entry: DriveFileEntry = resp.json().await?;
+                        Ok(Some(entry))
+                    }
+                })
+                .await?;
+
+            sent_offset += slice.len() as u64;
+            if let Some(e) = entry {
+                final_entry = Some(e);
+            }
+
+            // Optional upload bandwidth throttling
+            if max_upload_mibs > 0.0 {
+                let target_secs = (slice.len() as f64) / (max_upload_mibs * 1024.0 * 1024.0);
+                let elapsed = t0.elapsed().as_secs_f64();
+                if target_secs > elapsed {
+                    tokio::time::sleep(Duration::from_secs_f64(target_secs - elapsed)).await;
+                }
+            }
+        }
+
+        let entry = final_entry.ok_or_else(|| anyhow!("Google Drive resumable upload did not return final file metadata"))?;
+        let local_md5 = hex::encode(md5.finalize());
+        if let Some(ref remote_md5) = entry.md5_checksum {
+            if !remote_md5.eq_ignore_ascii_case(&local_md5) {
+                let _ = self.delete_file(&entry.id).await;
+                bail!(
+                    "MD5 verification mismatch on zone {zone_id}: local={local_md5} remote={remote_md5}"
+                );
+            }
+        } else {
+            warn!("Google Drive did not return md5Checksum for file {}", entry.id);
+        }
+        if let Some(ref sz_str) = entry.size {
+            let remote_sz: u64 = sz_str.parse().unwrap_or(0);
+            if remote_sz != encrypted_total {
+                let _ = self.delete_file(&entry.id).await;
+                bail!(
+                    "size mismatch on zone {zone_id}: expected={encrypted_total} remote={remote_sz}"
+                );
+            }
+        }
+
+        info!(
+            "uploaded encrypted {} zone {} gen {} -> file_id={} size={} bytes md5={}",
+            if is_conv { "conv" } else { "swr" },
+            zone_id,
+            generation,
+            entry.id,
+            encrypted_total,
+            local_md5
+        );
+
+        Ok(UploadedObject {
+            file_id: entry.id,
+            md5_hex: local_md5,
+            encrypted_size: encrypted_total,
+        })
+    }
+
+    /// Download an exact inclusive byte range `[start, end_incl]` from a Google Drive file,
+    /// returning `(payload, ttfb, total_duration)` for BBR bandwidth/TTFB estimation.
+    pub async fn range_get_timed(
+        &self,
+        file_id: &str,
+        start: u64,
+        end_incl: u64,
+    ) -> Result<(Vec<u8>, Duration, Duration)> {
+        let expected_len = (end_incl - start + 1) as usize;
+        let range_hdr = format!("bytes={start}-{end_incl}");
+        self.with_retry("range_get", || {
+            let fid = file_id.to_string();
+            let rh = range_hdr.clone();
+            async move {
+                let token = self.bearer_token().await?;
+                let t0 = Instant::now();
+                let resp = self
+                    .http
+                    .get(format!("{DRIVE_API_BASE}/files/{fid}"))
+                    .bearer_auth(&token)
+                    .query(&[("alt", "media")])
+                    .header(header::RANGE, &rh)
+                    .send()
+                    .await?;
+                let ttfb = t0.elapsed();
+                let resp = self.check_status(resp).await?;
+                let bytes = resp.bytes().await?;
+                let total = t0.elapsed();
+                if bytes.len() != expected_len {
+                    bail!(
+                        "range_get short read on {fid} ({rh}): expected {expected_len}, got {}",
+                        bytes.len()
+                    );
+                }
+                Ok((bytes.to_vec(), ttfb, total))
+            }
+        })
+        .await
+    }
+
+    /// Download an exact inclusive byte range `[start, end_incl]` from a Google Drive file.
+    pub async fn range_get(&self, file_id: &str, start: u64, end_incl: u64) -> Result<Vec<u8>> {
+        let (data, _, _) = self.range_get_timed(file_id, start, end_incl).await?;
+        Ok(data)
+    }
+
+    /// Upload or overwrite a small encrypted metadata blob (e.g., state.db snapshot) in `meta/`.
+    pub async fn upload_meta_blob(&self, name: &str, data: &[u8]) -> Result<String> {
+        let meta_folder = self.ensure_meta_folder().await?;
+        let key = format!("metafile:{name}");
+        let existing = self.state.kv_get(&key)?;
+        if existing.is_none() {
+            self.pace_create().await;
+        }
+        let fid = self
+            .with_retry("upload_meta_blob", || {
+                let meta_folder = meta_folder.clone();
+                let name = name.to_string();
+                let existing = existing.clone();
+                let payload = data.to_vec();
+                async move {
+                    let token = self.bearer_token().await?;
+                    // Use resumable upload even for small blobs to cleanly pass metadata + binary
+                    let init_req = if let Some(fid) = existing {
+                        self.http
+                            .patch(format!("{DRIVE_UPLOAD_BASE}/{fid}"))
+                            .bearer_auth(&token)
+                            .query(&[("uploadType", "resumable"), ("fields", "id,name")])
+                            .header("X-Upload-Content-Type", "application/octet-stream")
+                            .header("X-Upload-Content-Length", payload.len().to_string())
+                            .json(&serde_json::json!({ "name": name }))
+                    } else {
+                        self.http
+                            .post(DRIVE_UPLOAD_BASE)
+                            .bearer_auth(&token)
+                            .query(&[("uploadType", "resumable"), ("fields", "id,name")])
+                            .header("X-Upload-Content-Type", "application/octet-stream")
+                            .header("X-Upload-Content-Length", payload.len().to_string())
+                            .json(&serde_json::json!({ "name": name, "parents": [meta_folder] }))
+                    };
+                    let init_resp = self.check_status(init_req.send().await?).await?;
+                    let loc = init_resp
+                        .headers()
+                        .get(header::LOCATION)
+                        .ok_or_else(|| anyhow!("missing Location header for meta upload"))?
+                        .to_str()?
+                        .to_string();
+                    let put_resp = self
+                        .http
+                        .put(&loc)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::CONTENT_LENGTH, payload.len())
+                        .body(payload)
+                        .send()
+                        .await?;
+                    let put_resp = self.check_status(put_resp).await?;
+                    let entry: DriveFileEntry = put_resp.json().await?;
+                    Ok(entry.id)
+                }
+            })
+            .await?;
+        self.state.kv_set(&key, &fid)?;
+        Ok(fid)
+    }
+
+    /// Permanently delete a Google Drive file (bypassing Trash). 404 is treated as success.
+    pub async fn delete_file(&self, file_id: &str) -> Result<()> {
+        self.with_retry("delete_file", || {
+            let fid = file_id.to_string();
+            async move {
+                let token = self.bearer_token().await?;
+                let resp = self
+                    .http
+                    .delete(format!("{DRIVE_API_BASE}/files/{fid}"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                if resp.status() == StatusCode::NOT_FOUND {
+                    return Ok(());
+                }
+                let _ = self.check_status(resp).await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+
+    async fn check_status(&self, resp: reqwest::Response) -> Result<reqwest::Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            self.invalidate_token().await;
+            bail!("RETRYABLE:401:unauthorized");
+        }
+        let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || status.is_server_error()
+            || (status == StatusCode::FORBIDDEN
+                && (body.contains("RateLimitExceeded")
+                    || body.contains("rateLimitExceeded")
+                    || body.contains("quotaExceeded")
+                    || body.contains("QuotaExceeded")))
+        {
+            if body.contains("uploadQuotaExceeded") || body.contains("dailyLimitExceeded") {
+                bail!("QUOTA_EXCEEDED:{status}:{body}");
+            }
+            bail!("RETRYABLE:{status}:{body}");
+        }
+        bail!("PERMANENT:{status}:{body}");
+    }
+
+    async fn with_retry<T, F, Fut>(&self, op: &str, mut f: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut backoff_ms = 500u64;
+        for attempt in 1..=10 {
+            match f().await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("QUOTA_EXCEEDED:") {
+                        warn!("{op}: Google Drive daily quota exceeded; sleeping 30m before retry: {msg}");
+                        tokio::time::sleep(Duration::from_secs(1800)).await;
+                        continue;
+                    }
+                    let retryable = msg.contains("RETRYABLE:")
+                        || msg.contains("error sending request")
+                        || msg.contains("timed out")
+                        || msg.contains("connection reset")
+                        || msg.contains("broken pipe")
+                        || msg.contains("http2 error");
+                    if !retryable || attempt == 10 {
+                        return Err(e);
+                    }
+                    let jitter = (rand::random::<u64>() % 300) + 50;
+                    warn!(
+                        "{op}: transient error (attempt {attempt}/10), retrying in {}ms: {msg}",
+                        backoff_ms + jitter
+                    );
+                    tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)).await;
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                }
+            }
+        }
+        unreachable!()
+    }
+}
+
+fn parse_rclone_section(path: &Path, section: &str) -> Result<OAuthCreds> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("failed to read rclone config at {}", path.display()))?;
+    let target = format!("[{section}]");
+    let mut in_section = false;
+    let mut client_id = None;
+    let mut client_secret = None;
+    let mut token_json = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line == target;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "client_id" => client_id = Some(v.to_string()),
+                "client_secret" => client_secret = Some(v.to_string()),
+                "token" => token_json = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let client_id = client_id.ok_or_else(|| anyhow!("missing client_id in [{section}]"))?;
+    let client_secret = client_secret.ok_or_else(|| anyhow!("missing client_secret in [{section}]"))?;
+    let token_str = token_json.ok_or_else(|| anyhow!("missing token in [{section}]"))?;
+    let tok: RcloneTokenJson = serde_json::from_str(&token_str)
+        .context("failed to parse rclone OAuth token JSON")?;
+    let expiry = DateTime::parse_from_rfc3339(&tok.expiry)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
+
+    Ok(OAuthCreds {
+        client_id,
+        client_secret,
+        refresh_token: tok.refresh_token,
+        access_token: tok.access_token,
+        expiry,
+    })
+}

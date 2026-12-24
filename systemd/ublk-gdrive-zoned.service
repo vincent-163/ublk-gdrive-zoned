@@ -1,0 +1,25 @@
+[Unit]
+Description=Encrypted Google Drive Zoned Block Device (ublk UBLK_F_ZONED)
+After=network-online.target bcachefs-local-loop.service
+Wants=network-online.target
+Requires=bcachefs-local-loop.service
+
+[Service]
+Type=simple
+ExecStartPre=/sbin/modprobe ublk_drv
+ExecStartPre=/sbin/modprobe bcachefs
+ExecStart=/usr/local/sbin/ublk-gdrive-zoned serve \
+    --data-dir /var/lib/ublk-gdrive-zoned \
+    --dev-id 0 \
+    --queue-depth 64 \
+    --status-file /run/ublk-gdrive-zoned-status.json \
+    --io-timeout-ms 300000
+ExecStartPost=/bin/bash -c 'for i in $(seq 1 60); do [ -b /dev/ublkb0 ] && exit 0; sleep 0.5; done; exit 1'
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+LimitNOFILE=65536
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target
