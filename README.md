@@ -73,14 +73,14 @@ Google Drive has high TTFB (`~200–370 ms`), moderate per-user API read IOPS (`
 | `--bucket_size` (gdrive) | **`2M`** | Per-device (`format` / `device add`) | 128 logical sub-buckets per 256 MiB physical zone; fits 2× `1M` encoded extents cleanly with fine-grained GC. |
 | `--compression` | `lz4` | Format / runtime | Fast, negligible CPU overhead; skips incompressible data cleanly. |
 | `--metadata_replicas` | **`2`** | Format / runtime | Stores metadata (`btree` in SWR zones + `journal` in conv zones) on **both** `gdrive` and `local` SSD so the filesystem remains mountable even without the local SSD, while reading metadata at local NVMe/SSD speed (`rotational=0`). |
-| `--metadata_replicas_required` | **`1`** | Format / runtime | Allows mounting degraded with only `/dev/ublkb0` when moving to a fresh machine without local SSD. |
-| `--metadata_target` | **`none`** | Format / runtime | Allows `metadata_replicas=2` to place one copy on `local` and one copy on `gdrive`. |
+| `--degraded` | **`yes`** | Format / mount | Enables mounting `/dev/ublkb0` alone on a cold host without the original local SSD. |
+| `--write_degraded` | **`yes`** (or default `degraded`) | Format / runtime | Allows continued RW writes when mounted degraded without local SSD (`metadata_replicas=2` falls back gracefully to 1 replica on `gdrive`). |
+| `--metadata_target` | *(omit / `none` in sysfs)* | Format / runtime | Leaving `metadata_target` unset allows `metadata_replicas=2` to place one copy on `local` and one copy on `gdrive`. |
 | `--data_replicas` | `1` | Format / runtime | Single remote encrypted copy on Google Drive. |
 | `--foreground_target` | **`gdrive`** | Format / runtime | Streams new writes straight to `/dev/ublkb0` (preserving local SSD for metadata + hot read cache). Use `local` only if you have a large NVMe writeback tier. |
 | `--background_target` | **`gdrive`** | Format / runtime | Ensures all durable user data resides on Google Drive. |
 | `--promote_target` | **`local`** | Format / runtime | Promotes frequently-read extents (`promote_whole_extents=1`) onto local SSD (`cached`, zero durability risk). |
 | `--dev_readahead` | `16M` | Format / runtime (auto-tuned) | Automatically tuned live (`4M..64M`) by `ublk-gdrive-zoned`'s BBR estimator. |
-| `--degraded` | **`yes`** | Format / mount | Enables mounting `/dev/ublkb0` alone on a cold host without the original local SSD. |
 
 ### Recommended Format Command (24 GiB Local SSD + 28 TiB Google Drive)
 
@@ -94,13 +94,12 @@ sudo bcachefs format -f \
   --compression=lz4 \
   --dev_readahead=16M \
   --metadata_replicas=2 \
-  --metadata_replicas_required=1 \
   --data_replicas=1 \
-  --metadata_target=none \
   --foreground_target=gdrive \
   --background_target=gdrive \
   --promote_target=local \
   --degraded=yes \
+  --write_degraded=yes \
   --label=local /dev/loop0 \
   --label=gdrive --bucket_size=2M /dev/ublkb0
 ```
@@ -128,7 +127,7 @@ sudo mount -t bcachefs -o noatime,degraded=yes /dev/ublkb0 /mnt/gdrive
 > ```bash
 > sudo bcachefs set-fs-option --encoded_extent_max=1M /dev/loop0 /dev/ublkb0
 > ```
-> Then remount and apply runtime options (`metadata_replicas=2`, `metadata_replicas_required=1`, `metadata_target=none`, `degraded=yes`).
+> Then remount and apply runtime options (`metadata_replicas=2`, `metadata_target=none`, `degraded=yes`, `write_degraded=yes`).
 
 ---
 
