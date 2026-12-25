@@ -597,18 +597,52 @@ fn run_queue_loop(
             new_requests.push((tag, iod));
         }
 
-        // Dispatch fetched IO requests to Tokio async pool
+        // Dispatch fetched IO requests to Tokio async pool with a Drop guard so
+        // no ublk tag can ever leak even if a worker task panics.
+        struct CompletionGuard {
+            tag: u16,
+            comp_tx: mpsc::Sender<IoCompletion>,
+            evfd: RawFd,
+            sent: bool,
+        }
+        impl CompletionGuard {
+            fn send(mut self, comp: IoCompletion) {
+                self.sent = true;
+                let _ = self.comp_tx.send(comp);
+                let one: u64 = 1;
+                unsafe {
+                    libc::write(self.evfd, &one as *const u64 as *const libc::c_void, 8);
+                }
+            }
+        }
+        impl Drop for CompletionGuard {
+            fn drop(&mut self) {
+                if !self.sent {
+                    error!("ublk tag {} task aborted/panicked; returning -EIO", self.tag);
+                    let _ = self.comp_tx.send(IoCompletion {
+                        tag: self.tag,
+                        result: -libc::EIO,
+                        zone_append_lba: 0,
+                    });
+                    let one: u64 = 1;
+                    unsafe {
+                        libc::write(self.evfd, &one as *const u64 as *const libc::c_void, 8);
+                    }
+                }
+            }
+        }
         for (tag, iod) in new_requests {
             let backend = Arc::clone(&backend);
             let char_file = Arc::clone(&char_file);
-            let comp_tx = comp_tx.clone();
+            let guard = CompletionGuard {
+                tag,
+                comp_tx: comp_tx.clone(),
+                evfd,
+                sent: false,
+            };
             rt.spawn(async move {
                 let comp = execute_io(tag, iod, backend, char_file).await;
-                let _ = comp_tx.send(comp);
-                let one: u64 = 1;
-                unsafe {
-                    libc::write(evfd, &one as *const u64 as *const libc::c_void, 8);
-                }
+                guard.send(comp);
             });
         }
 
@@ -648,7 +682,12 @@ fn run_queue_loop(
                     .user_data(EVENTFD_USER_DATA)
                     .into();
             unsafe {
-                let _ = ring.submission().push(&poll_sqe);
+                if ring.submission().push(&poll_sqe).is_err() {
+                    let _ = ring.submit();
+                    if let Err(e) = ring.submission().push(&poll_sqe) {
+                        error!("CRITICAL: failed to re-arm eventfd PollAdd: {e}");
+                    }
+                }
             }
         }
     }
