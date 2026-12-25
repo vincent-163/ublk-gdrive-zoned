@@ -149,7 +149,6 @@ pub struct ZonedBackend {
     pub master_key: Arc<MasterKey>,
     zones: RwLock<Vec<ZoneRecord>>,
     zone_locks: Vec<AsyncMutex<()>>,
-    conv_dirty: Vec<AtomicBool>,
     read_cache: AsyncMutex<ReadCache>,
     prefetcher: Arc<BbrPrefetcher>,
     inflight_reads: AsyncMutex<HashMap<CacheKey, Arc<Notify>>>,
@@ -233,10 +232,6 @@ impl ZonedBackend {
         for _ in 0..cfg.nr_zones {
             zone_locks.push(AsyncMutex::new(()));
         }
-        let mut conv_dirty = Vec::with_capacity(cfg.conv_zones as usize);
-        for _ in 0..cfg.conv_zones {
-            conv_dirty.push(AtomicBool::new(false));
-        }
 
         let read_cache = ReadCache::new(state.read_cache_dir(), cfg.read_cache_bytes())?;
 
@@ -261,7 +256,6 @@ impl ZonedBackend {
             master_key,
             zones: RwLock::new(zones),
             zone_locks,
-            conv_dirty,
             read_cache: AsyncMutex::new(read_cache),
             prefetcher,
             inflight_reads: AsyncMutex::new(HashMap::new()),
@@ -291,7 +285,7 @@ impl ZonedBackend {
         });
         let b3 = Arc::clone(self);
         tokio::spawn(async move {
-            b3.conv_backup_and_status_loop(status_file, dev_id).await;
+            b3.status_and_autotune_loop(status_file, dev_id).await;
         });
     }
 
@@ -680,7 +674,6 @@ impl ZonedBackend {
                 error!("conv write error zone {zone_id}: {e:#}");
                 libc::EIO
             })?;
-            self.conv_dirty[zone_id as usize].store(true, Ordering::Release);
             return Ok(());
         }
 
@@ -1247,10 +1240,11 @@ impl ZonedBackend {
         }
     }
 
-    /// Periodically backup encrypted metadata, dynamically tune bcachefs `dev_readahead`
-    /// from live BBR BDP measurements, and write JSON telemetry.
-    async fn conv_backup_and_status_loop(self: Arc<Self>, status_file: PathBuf, dev_id: u32) {
-        let mut last_backup = Instant::now();
+    /// Dynamically tune bcachefs `dev_readahead` from live BBR BDP measurements
+    /// and write JSON telemetry. Dirty `conv` zones and incomplete SWR zones stay
+    /// strictly local on SSD until sealed (`FULL`/`FINISH`) or explicitly packed
+    /// via `ublk-gdrive-zoned migrate-pack`.
+    async fn status_and_autotune_loop(self: Arc<Self>, status_file: PathBuf, dev_id: u32) {
         let mut last_ra_update: Option<Instant> = None;
         let mut last_applied_ra_mib: Option<usize> = None;
         let ublk_dev_name = format!("ublkb{dev_id}");
@@ -1265,13 +1259,7 @@ impl ZonedBackend {
 
             let _ = self.write_status_file(&status_file).await;
             if self.shutdown.load(Ordering::Relaxed) {
-                let _ = self.backup_dirty_conv_and_meta().await;
-                let _ = self.write_status_file(&status_file).await;
                 break;
-            }
-            if last_backup.elapsed() >= Duration::from_secs(300) {
-                let _ = self.backup_dirty_conv_and_meta().await;
-                last_backup = Instant::now();
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -1358,71 +1346,6 @@ impl ZonedBackend {
                 );
             }
         }
-    }
-
-    pub async fn backup_dirty_conv_and_meta(&self) -> Result<()> {
-        let mut any_dirty = false;
-        let zone_bytes = self.cfg.zone_size_bytes();
-        let limit_bytes = self.cfg.daily_upload_limit_bytes();
-
-        for z in 0..self.cfg.conv_zones {
-            if !self.conv_dirty[z as usize].swap(false, Ordering::AcqRel) {
-                continue;
-            }
-            any_dirty = true;
-            let conv_path = self.state.conv_zone_path(z);
-            let snapshot_path = self.state.data_dir().join("staging").join(format!("conv_snap_{z:06x}.tmp"));
-            // Snapshot local conv zone quickly so live IO isn't blocked during cloud backup
-            let _zlock = self.zone_locks[z as usize].lock().await;
-            fs::copy(&conv_path, &snapshot_path)?;
-            drop(_zlock);
-
-            // Only upload up to last non-zero 64 KiB chunk (saves huge quota when conv zone is mostly empty!)
-            let active_len = find_nonzero_tail(&snapshot_path, zone_bytes).unwrap_or(65_536).max(65_536);
-            let est = crate::crypto::encrypted_size_for_plain(active_len);
-            if self.state.quota_wait_duration(est, limit_bytes)?.is_some() {
-                self.conv_dirty[z as usize].store(true, Ordering::Release);
-                let _ = fs::remove_file(&snapshot_path);
-                continue;
-            }
-            let key = format!("convfile:{z}");
-            let existing = self.state.kv_get(&key)?;
-            match self
-                .gdrive
-                .upload_encrypted_zone(
-                    &snapshot_path,
-                    z,
-                    1,
-                    true,
-                    active_len,
-                    &self.master_key,
-                    self.cfg.max_upload_mibs,
-                    existing.as_deref(),
-                )
-                .await
-            {
-                Ok(obj) => {
-                    let _ = self.state.record_upload_bytes(obj.encrypted_size);
-                    let _ = self.state.kv_set(&key, &obj.file_id);
-                }
-                Err(e) => {
-                    warn!("conv zone {z} cloud backup failed (will retry): {e:#}");
-                    self.conv_dirty[z as usize].store(true, Ordering::Release);
-                }
-            }
-            let _ = fs::remove_file(&snapshot_path);
-        }
-
-        if any_dirty {
-            // Backup encrypted JSON manifest of zone table to `meta/zone_manifest.enc`
-            let zones = self.state.load_all_zones()?;
-            let manifest = serde_json::to_vec(&zones)?;
-            let enc = self.master_key.encrypt_blob(b"zone-manifest-v1", &manifest)?;
-            if let Err(e) = self.gdrive.upload_meta_blob("zone_manifest.enc", &enc).await {
-                warn!("zone_manifest.enc upload failed: {e:#}");
-            }
-        }
-        Ok(())
     }
 
     pub async fn status_snapshot(&self) -> Result<StatusSnapshot> {
@@ -1563,7 +1486,7 @@ fn enforce_bcachefs_bdi_strict_limit() {
     }
 }
 
-fn find_nonzero_tail(path: &std::path::Path, max_len: u64) -> Result<u64> {
+pub(crate) fn find_nonzero_tail(path: &std::path::Path, max_len: u64) -> Result<u64> {
     let mut f = File::open(path)?;
     let len = f.metadata()?.len().min(max_len);
     let mut buf = vec![0u8; CRYPTO_CHUNK_PLAIN];

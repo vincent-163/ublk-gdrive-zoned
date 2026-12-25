@@ -66,6 +66,7 @@ pub struct StatusSnapshot {
     pub full_zones: u32,
     pub staging_pending_upload: u32,
     pub cloud_committed: u32,
+    pub cloud_committed_bytes: u64,
     pub pending_deletes: u32,
     pub upload_used_24h_bytes: u64,
     pub upload_limit_24h_bytes: u64,
@@ -475,6 +476,7 @@ impl StateStore {
         let mut full = 0u32;
         let mut pending_up = 0u32;
         let mut cloud_ok = 0u32;
+        let mut cloud_bytes = 0u64;
 
         for z in &zones {
             if z.is_conv {
@@ -489,7 +491,10 @@ impl StateStore {
             }
             match z.storage {
                 StorageState::StagingPendingUpload => pending_up += 1,
-                StorageState::CloudCommitted => cloud_ok += 1,
+                StorageState::CloudCommitted => {
+                    cloud_ok += 1;
+                    cloud_bytes += z.encrypted_size;
+                }
                 StorageState::LocalOnly => {}
             }
         }
@@ -505,6 +510,7 @@ impl StateStore {
             full_zones: full,
             staging_pending_upload: pending_up,
             cloud_committed: cloud_ok,
+            cloud_committed_bytes: cloud_bytes,
             pending_deletes: pending_del,
             upload_used_24h_bytes: used_24h,
             upload_limit_24h_bytes: cfg.daily_upload_limit_bytes(),
@@ -546,6 +552,78 @@ impl StateStore {
     pub fn valid_bytes_from_wp(cfg: &DaemonConfig, zone_id: u32, wp_sector: u64) -> u64 {
         let start = Self::zone_start_sector(cfg, zone_id);
         wp_sector.saturating_sub(start) * SECTOR_SIZE
+    }
+
+    /// Resize the zone table to `new_nr_zones`.
+    /// When shrinking, returns any cloud `gdrive_file_id`s in `[new_nr_zones, old_nr_zones)`
+    /// (refusing non-empty zones unless `force_delete_tail` is true).
+    pub fn resize_zones(
+        &self,
+        cfg: &DaemonConfig,
+        new_nr_zones: u32,
+        force_delete_tail: bool,
+    ) -> Result<Vec<String>> {
+        if new_nr_zones <= cfg.conv_zones {
+            anyhow::bail!(
+                "new_nr_zones ({new_nr_zones}) must be > conv_zones ({})",
+                cfg.conv_zones
+            );
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let old_nr_zones: u32 =
+            conn.query_row("SELECT COUNT(*) FROM zones", [], |r| r.get::<_, i64>(0))? as u32;
+
+        let mut deleted_cloud_ids = Vec::new();
+        if new_nr_zones < old_nr_zones {
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT zone_id, cond, storage, gdrive_file_id FROM zones WHERE zone_id >= ?1 ORDER BY zone_id",
+                )?;
+                let rows = stmt.query_map(params![new_nr_zones as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, i64>(1)? as u8,
+                        StorageState::from_i64(r.get::<_, i64>(2)?),
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (zid, cond, storage, fid) = row?;
+                    if !force_delete_tail
+                        && (cond != ZONE_COND_EMPTY || storage != StorageState::LocalOnly)
+                    {
+                        anyhow::bail!(
+                            "refusing to shrink past non-empty zone {} (cond=0x{:x}, storage={:?}); \
+                             shrink bcachefs first (`bcachefs device resize`) or pass --force-delete-tail",
+                            zid,
+                            cond,
+                            storage
+                        );
+                    }
+                    if let Some(id) = fid {
+                        deleted_cloud_ids.push(id);
+                    }
+                }
+            }
+            let tx = conn.transaction()?;
+            tx.execute("DELETE FROM zones WHERE zone_id >= ?1", params![new_nr_zones as i64])?;
+            tx.commit()?;
+        } else if new_nr_zones > old_nr_zones {
+            let zone_sectors = cfg.zone_sectors();
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT INTO zones (zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size)
+                     VALUES (?1, 0, ?2, ?3, 1, 0, 0, 0)",
+                )?;
+                for z in old_nr_zones..new_nr_zones {
+                    let start_sec = (z as u64) * zone_sectors;
+                    stmt.execute(params![z as i64, ZONE_COND_EMPTY as i64, start_sec as i64])?;
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(deleted_cloud_ids)
     }
 }
 
@@ -603,6 +681,23 @@ mod tests {
         assert_eq!(new_gen, 2);
         assert_eq!(old_fid.as_deref(), Some("file_abc"));
         assert_eq!(store.list_pending_deletes(10).unwrap().len(), 1);
+
+        // Shrink fails if a tail zone is non-empty, succeeds once empty
+        let mut z12 = store.get_zone(12).unwrap();
+        z12.cond = ZONE_COND_FULL;
+        z12.storage = StorageState::CloudCommitted;
+        z12.gdrive_file_id = Some("file_tail".into());
+        store.update_zone(&z12).unwrap();
+        assert!(store.resize_zones(&cfg, 10, false).is_err());
+
+        let deleted = store.resize_zones(&cfg, 10, true).unwrap();
+        assert_eq!(deleted, vec!["file_tail".to_string()]);
+        assert_eq!(store.load_all_zones().unwrap().len(), 10);
+
+        // Grow back to 12 zones
+        let deleted2 = store.resize_zones(&cfg, 12, false).unwrap();
+        assert!(deleted2.is_empty());
+        assert_eq!(store.load_all_zones().unwrap().len(), 12);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

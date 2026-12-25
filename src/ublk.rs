@@ -65,8 +65,8 @@ const UBLK_QID_OFF: u32 = 41;
 const BLK_ZONE_TYPE_CONVENTIONAL: u8 = 0x1;
 const BLK_ZONE_TYPE_SEQWRITE_REQ: u8 = 0x2;
 
-const MAX_IO_BUF_BYTES: u32 = 512 * 1024; // 512 KiB (128 pages, safely below BIO_MAX_VECS=256)
-const MAX_ZONE_APPEND_SECTORS: u32 = 1024; // 512 KiB per ZONE_APPEND bio
+const MAX_IO_BUF_BYTES: u32 = 1024 * 1024; // 1 MiB (256 pages == BIO_MAX_VECS, matches encoded_extent_max=1M)
+const MAX_ZONE_APPEND_SECTORS: u32 = 1024; // 512 KiB per ZONE_APPEND bio (>= 256 KiB btree node size)
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -310,7 +310,7 @@ impl UblkRunner {
                 logical_bs_shift: 12,  // 4096 B
                 physical_bs_shift: 12, // 4096 B
                 io_min_shift: 12,      // 4096 B
-                io_opt_shift: 18,      // 256 KiB
+                io_opt_shift: 20,      // 1 MiB (matches Google Drive IOPS/BW sweet spot)
                 max_sectors,
                 chunk_sectors: cfg.zone_sectors() as u32,
                 dev_sectors: cfg.dev_sectors(),

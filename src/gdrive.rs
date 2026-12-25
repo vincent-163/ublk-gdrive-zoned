@@ -611,11 +611,14 @@ impl GDriveClient {
         Ok(data)
     }
 
-    /// Upload or overwrite a small encrypted metadata blob (e.g., state.db snapshot) in `meta/`.
+    /// Upload or overwrite a small encrypted metadata blob (e.g., migration manifest) in `meta/`.
     pub async fn upload_meta_blob(&self, name: &str, data: &[u8]) -> Result<String> {
         let meta_folder = self.ensure_meta_folder().await?;
         let key = format!("metafile:{name}");
-        let existing = self.state.kv_get(&key)?;
+        let existing = match self.state.kv_get(&key)? {
+            Some(id) => Some(id),
+            None => self.find_meta_file(name).await?.map(|e| e.id),
+        };
         if existing.is_none() {
             self.pace_create().await;
         }
@@ -668,6 +671,269 @@ impl GDriveClient {
             .await?;
         self.state.kv_set(&key, &fid)?;
         Ok(fid)
+    }
+
+    /// Look up a named file inside `<remote_folder>/meta/`.
+    pub async fn find_meta_file(&self, name: &str) -> Result<Option<DriveFileEntry>> {
+        let meta_folder = self.ensure_meta_folder().await?;
+        let q = format!(
+            "name='{}' and '{}' in parents and trashed=false",
+            name.replace('\'', "\\'"),
+            meta_folder
+        );
+        self.with_retry("find_meta_file", || {
+            let q = q.clone();
+            async move {
+                let token = self.bearer_token().await?;
+                let resp = self
+                    .http
+                    .get(format!("{DRIVE_API_BASE}/files"))
+                    .bearer_auth(&token)
+                    .query(&[
+                        ("q", q.as_str()),
+                        ("fields", "files(id,name,md5Checksum,size)"),
+                        ("pageSize", "5"),
+                    ])
+                    .send()
+                    .await?;
+                let resp = self.check_status(resp).await?;
+                let list: DriveFileList = resp.json().await?;
+                Ok(list.files.into_iter().next())
+            }
+        })
+        .await
+    }
+
+    /// Download a small file from Google Drive completely into memory.
+    pub async fn download_file_bytes(&self, file_id: &str) -> Result<Vec<u8>> {
+        self.with_retry("download_file_bytes", || {
+            let fid = file_id.to_string();
+            async move {
+                self.read_limiter.acquire().await;
+                let token = self.bearer_token().await?;
+                let resp = self
+                    .http
+                    .get(format!("{DRIVE_API_BASE}/files/{fid}"))
+                    .bearer_auth(&token)
+                    .query(&[("alt", "media")])
+                    .send()
+                    .await?;
+                let resp = self.check_status(resp).await?;
+                Ok(resp.bytes().await?.to_vec())
+            }
+        })
+        .await
+    }
+
+    /// Stream-encrypt a local file (first `valid_bytes`) in 64 KiB AES-256-GCM chunks
+    /// directly into `<remote_folder>/meta/<remote_name>` via 16 MiB resumable upload
+    /// (zero extra local temp disk space required).
+    pub async fn upload_encrypted_meta_stream(
+        &self,
+        local_path: &Path,
+        remote_name: &str,
+        zone_id_tag: u32,
+        generation: u64,
+        valid_bytes: u64,
+        master_key: &MasterKey,
+        max_upload_mibs: f64,
+    ) -> Result<UploadedObject> {
+        let num_chunks = valid_bytes.div_ceil(CRYPTO_CHUNK_PLAIN as u64).max(1);
+        let encrypted_total = num_chunks * (CRYPTO_CHUNK_CIPHER as u64);
+        let meta_folder = self.ensure_meta_folder().await?;
+        let existing_id = self.find_meta_file(remote_name).await?.map(|e| e.id);
+        if existing_id.is_none() {
+            self.pace_create().await;
+        }
+        let upload_uri = self
+            .with_retry("init_meta_stream", || {
+                let meta_folder = meta_folder.clone();
+                let remote_name = remote_name.to_string();
+                let existing = existing_id.clone();
+                async move {
+                    let token = self.bearer_token().await?;
+                    let req = if let Some(fid) = existing {
+                        self.http
+                            .patch(format!("{DRIVE_UPLOAD_BASE}/{fid}"))
+                            .bearer_auth(&token)
+                            .query(&[
+                                ("uploadType", "resumable"),
+                                ("fields", "id,name,md5Checksum,size"),
+                            ])
+                            .header("X-Upload-Content-Type", "application/octet-stream")
+                            .header("X-Upload-Content-Length", encrypted_total.to_string())
+                            .json(&serde_json::json!({ "name": remote_name }))
+                    } else {
+                        self.http
+                            .post(DRIVE_UPLOAD_BASE)
+                            .bearer_auth(&token)
+                            .query(&[
+                                ("uploadType", "resumable"),
+                                ("fields", "id,name,md5Checksum,size"),
+                            ])
+                            .header("X-Upload-Content-Type", "application/octet-stream")
+                            .header("X-Upload-Content-Length", encrypted_total.to_string())
+                            .json(&serde_json::json!({
+                                "name": remote_name,
+                                "parents": [meta_folder],
+                            }))
+                    };
+                    let resp = self.check_status(req.send().await?).await?;
+                    let loc = resp
+                        .headers()
+                        .get(header::LOCATION)
+                        .ok_or_else(|| anyhow!("missing Location header for meta stream"))?
+                        .to_str()?
+                        .to_string();
+                    Ok(loc)
+                }
+            })
+            .await?;
+
+        let zone_cipher = master_key.zone_cipher(true, zone_id_tag, generation);
+        let mut md5 = Md5::new();
+        let mut src = File::open(local_path)
+            .with_context(|| format!("failed to open {}", local_path.display()))?;
+        let file_len = src.metadata()?.len();
+
+        let mut plain_buf = vec![0u8; CRYPTO_CHUNK_PLAIN];
+        let mut pending_ct = Vec::with_capacity(UPLOAD_CHUNK_SIZE + CRYPTO_CHUNK_CIPHER);
+        let mut next_chunk_idx: u64 = 0;
+        let mut sent_offset: u64 = 0;
+        let mut final_entry: Option<DriveFileEntry> = None;
+
+        while sent_offset < encrypted_total {
+            while pending_ct.len() < UPLOAD_CHUNK_SIZE && next_chunk_idx < num_chunks {
+                let plain_off = next_chunk_idx * (CRYPTO_CHUNK_PLAIN as u64);
+                plain_buf.fill(0);
+                if plain_off < file_len && plain_off < valid_bytes {
+                    let to_read = ((file_len.min(valid_bytes) - plain_off) as usize).min(CRYPTO_CHUNK_PLAIN);
+                    src.seek(SeekFrom::Start(plain_off))?;
+                    src.read_exact(&mut plain_buf[..to_read])?;
+                }
+                zone_cipher.encrypt_chunk(next_chunk_idx as u32, &plain_buf, &mut pending_ct)?;
+                next_chunk_idx += 1;
+            }
+            let is_last = next_chunk_idx >= num_chunks && pending_ct.len() <= UPLOAD_CHUNK_SIZE;
+            let send_len = if is_last { pending_ct.len() } else { UPLOAD_CHUNK_SIZE };
+            let slice: Vec<u8> = pending_ct.drain(..send_len).collect();
+            md5.update(&slice);
+            let range_start = sent_offset;
+            let range_end = sent_offset + (slice.len() as u64) - 1;
+            let content_range = format!("bytes {range_start}-{range_end}/{encrypted_total}");
+
+            let t0 = Instant::now();
+            let entry = self
+                .with_retry("put_meta_stream_chunk", || {
+                    let uri = upload_uri.clone();
+                    let cr = content_range.clone();
+                    let body = slice.clone();
+                    async move {
+                        let resp = self
+                            .http
+                            .put(&uri)
+                            .header(header::CONTENT_TYPE, "application/octet-stream")
+                            .header(header::CONTENT_RANGE, &cr)
+                            .header(header::CONTENT_LENGTH, body.len())
+                            .body(body)
+                            .send()
+                            .await?;
+                        let st = resp.status();
+                        if st == StatusCode::PERMANENT_REDIRECT || st.as_u16() == 308 {
+                            return Ok(None);
+                        }
+                        let resp = self.check_status(resp).await?;
+                        let entry: DriveFileEntry = resp.json().await?;
+                        Ok(Some(entry))
+                    }
+                })
+                .await?;
+            sent_offset += slice.len() as u64;
+            if let Some(e) = entry {
+                final_entry = Some(e);
+            }
+            if max_upload_mibs > 0.0 {
+                let target_secs = (slice.len() as f64) / (max_upload_mibs * 1024.0 * 1024.0);
+                let elapsed = t0.elapsed().as_secs_f64();
+                if target_secs > elapsed {
+                    tokio::time::sleep(Duration::from_secs_f64(target_secs - elapsed)).await;
+                }
+            }
+        }
+
+        let entry = final_entry.ok_or_else(|| anyhow!("meta stream upload missing final response"))?;
+        let local_md5 = hex::encode(md5.finalize());
+        if let Some(ref remote_md5) = entry.md5_checksum {
+            if !remote_md5.eq_ignore_ascii_case(&local_md5) {
+                let _ = self.delete_file(&entry.id).await;
+                bail!("MD5 mismatch on migration part {remote_name}: local={local_md5} remote={remote_md5}");
+            }
+        }
+        Ok(UploadedObject {
+            file_id: entry.id,
+            md5_hex: local_md5,
+            encrypted_size: encrypted_total,
+        })
+    }
+
+    /// Download and stream-decrypt a chunk-encrypted migration file from Google Drive
+    /// directly to `dst_path`, truncating/extending to `final_file_len` and calling `sync_all()`.
+    pub async fn download_encrypted_meta_stream(
+        &self,
+        file_id: &str,
+        zone_id_tag: u32,
+        generation: u64,
+        valid_bytes: u64,
+        final_file_len: u64,
+        dst_path: &Path,
+        master_key: &MasterKey,
+    ) -> Result<()> {
+        use std::io::Write;
+        let num_chunks = valid_bytes.div_ceil(CRYPTO_CHUNK_PLAIN as u64).max(1);
+        let zc = master_key.zone_cipher(true, zone_id_tag, generation);
+        let tmp_path = dst_path.with_extension("restore_tmp");
+        if let Some(parent) = tmp_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+
+        // Fetch in 8 MiB batches (128 chunks) for fast HTTP/2 throughput & bounded RAM
+        const BATCH_CHUNKS: u64 = 128;
+        let mut chunk_idx = 0u64;
+        let mut written_plain = 0u64;
+        while chunk_idx < num_chunks {
+            let take = (num_chunks - chunk_idx).min(BATCH_CHUNKS);
+            let c_start = chunk_idx * (CRYPTO_CHUNK_CIPHER as u64);
+            let c_end_incl = (chunk_idx + take) * (CRYPTO_CHUNK_CIPHER as u64) - 1;
+            let ciphertext = self.range_get(file_id, c_start, c_end_incl).await?;
+            let mut plain_batch = Vec::with_capacity((take as usize) * CRYPTO_CHUNK_PLAIN);
+            for i in 0..take {
+                let off = (i as usize) * CRYPTO_CHUNK_CIPHER;
+                zc.decrypt_chunk(
+                    (chunk_idx + i) as u32,
+                    &ciphertext[off..off + CRYPTO_CHUNK_CIPHER],
+                    &mut plain_batch,
+                )?;
+            }
+            let rem_valid = valid_bytes.saturating_sub(written_plain) as usize;
+            let to_write = plain_batch.len().min(rem_valid);
+            if to_write > 0 {
+                out_file.write_all(&plain_batch[..to_write])?;
+                written_plain += to_write as u64;
+            }
+            chunk_idx += take;
+        }
+        if final_file_len > written_plain {
+            out_file.set_len(final_file_len)?;
+        }
+        out_file.sync_all()?;
+        drop(out_file);
+        fs::rename(&tmp_path, dst_path)?;
+        Ok(())
     }
 
     /// Permanently delete a Google Drive file (bypassing Trash). 404 is treated as success.

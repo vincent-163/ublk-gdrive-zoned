@@ -131,9 +131,79 @@ pub enum Command {
         #[arg(long)]
         read_rate_burst: Option<f64>,
 
+        /// Automatically download & delete a remote migration bundle if `data_dir/state.db` is missing
+        #[arg(long, default_value_t = false)]
+        auto_restore: bool,
+
+        /// Master key path (only used with `--auto-restore` when `config.json` does not exist yet)
+        #[arg(long, default_value = "/etc/ublk-gdrive-zoned/master.key")]
+        key_file: PathBuf,
+
+        /// rclone.conf path (only used with `--auto-restore` when `config.json` does not exist yet)
+        #[arg(long, default_value = "/root/.config/rclone/rclone.conf")]
+        rclone_conf: PathBuf,
+
+        /// Remote section name in rclone.conf (only used with `--auto-restore`)
+        #[arg(long, default_value = "gdrive")]
+        rclone_remote: String,
+
+        /// Root folder name on Google Drive (only used with `--auto-restore`)
+        #[arg(long, default_value = "bcachefs-zoned-store")]
+        remote_folder: String,
+
         /// Block device IO timeout in milliseconds (set via sysfs)
         #[arg(long, default_value_t = 300_000)]
         io_timeout_ms: u64,
+    },
+
+    /// Pack and upload encrypted local state (conv zones + dirty SWR zones + state.db)
+    /// to Google Drive `meta/` for clean migration to another machine (daemon must be stopped)
+    MigratePack {
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+
+        /// Allow packing even if completed full SWR zones are still waiting to upload
+        #[arg(long, default_value_t = false)]
+        allow_pending_uploads: bool,
+    },
+
+    /// Download, decrypt, and restore a migration bundle onto a new machine, then
+    /// permanently delete the remote migration bundle from Google Drive
+    MigrateRestore {
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+
+        #[arg(long, default_value = "/etc/ublk-gdrive-zoned/master.key")]
+        key_file: PathBuf,
+
+        #[arg(long, default_value = "/root/.config/rclone/rclone.conf")]
+        rclone_conf: PathBuf,
+
+        #[arg(long, default_value = "gdrive")]
+        rclone_remote: String,
+
+        #[arg(long, default_value = "bcachefs-zoned-store")]
+        remote_folder: String,
+
+        /// Keep remote migration bundle on Google Drive after restore (default: delete after verify)
+        #[arg(long, default_value_t = false)]
+        keep_remote: bool,
+    },
+
+    /// Resize the virtual zoned device zone count (shrink or grow; daemon must be stopped).
+    /// When shrinking after `bcachefs device resize`, verifies tail zones are empty and
+    /// guarantees Google Drive occupancy stays within the new size.
+    Resize {
+        #[arg(long, default_value = "/var/lib/ublk-gdrive-zoned")]
+        data_dir: PathBuf,
+
+        /// Target total number of zones (e.g. 20480 = 5 TiB at 256 MiB/zone)
+        #[arg(long)]
+        nr_zones: u32,
+
+        /// Force-delete any non-empty tail zones on Google Drive (DANGEROUS unless filesystem already shrunk)
+        #[arg(long, default_value_t = false)]
+        force_delete_tail: bool,
     },
 
     /// Show current local zone states, upload quota usage, and pending queues
