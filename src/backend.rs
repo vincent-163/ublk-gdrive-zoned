@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,7 +151,7 @@ pub struct ZonedBackend {
     zone_locks: Vec<AsyncMutex<()>>,
     read_cache: AsyncMutex<ReadCache>,
     prefetcher: Arc<BbrPrefetcher>,
-    inflight_reads: AsyncMutex<HashMap<CacheKey, Arc<Notify>>>,
+    inflight_reads: AsyncMutex<HashMap<CacheKey, watch::Receiver<bool>>>,
     upload_notify: Arc<Notify>,
     delete_notify: Arc<Notify>,
     staging_freed_notify: Arc<Notify>,
@@ -514,21 +514,27 @@ impl ZonedBackend {
                 }
             }
 
-            // Singleflight deduplication for concurrent reads hitting the same 1 MiB block
-            let existing_notify = {
+            // Singleflight deduplication for concurrent reads hitting the same 1 MiB block.
+            // Uses watch::channel(false) so waiters dropping the mutex can never miss a wakeup.
+            let existing_or_tx = {
                 let mut inflight = self.inflight_reads.lock().await;
-                if let Some(n) = inflight.get(&key) {
-                    Some(Arc::clone(n))
+                inflight.retain(|_, rx| !*rx.borrow() && rx.has_changed().is_ok());
+                if let Some(rx) = inflight.get(&key) {
+                    Err(rx.clone())
                 } else {
-                    inflight.insert(key, Arc::new(Notify::new()));
-                    None
+                    let (tx, rx) = watch::channel(false);
+                    inflight.insert(key, rx);
+                    Ok(tx)
                 }
             };
 
-            if let Some(notify) = existing_notify {
-                notify.notified().await;
-                continue;
-            }
+            let done_tx = match existing_or_tx {
+                Err(mut rx) => {
+                    let _ = rx.wait_for(|&done| done).await;
+                    continue;
+                }
+                Ok(tx) => tx,
+            };
 
             // We own the singleflight fetch for `key`
             let fetch_res = self
@@ -541,13 +547,12 @@ impl ZonedBackend {
                 cache.put(key, plain);
             }
 
-            let notify = {
+            {
                 let mut inflight = self.inflight_reads.lock().await;
-                inflight.remove(&key)
-            };
-            if let Some(n) = notify {
-                n.notify_waiters();
+                inflight.remove(&key);
+                let _ = done_tx.send(true);
             }
+            drop(done_tx);
 
             return fetch_res;
         }
@@ -1300,9 +1305,9 @@ impl ZonedBackend {
         if !has_samples {
             return;
         }
-        // Cooldown of 30s between superblock option updates to avoid churn
+        // Cooldown of 120s between superblock option updates to avoid churn
         if let Some(prev) = *last_update {
-            if prev.elapsed() < Duration::from_secs(30) {
+            if prev.elapsed() < Duration::from_secs(120) {
                 return;
             }
         }
@@ -1313,11 +1318,17 @@ impl ZonedBackend {
         }
 
         let val_str = format!("{target_mib}M\n");
-        match fs::write(&opt_path, &val_str) {
-            Ok(()) => {
+        let opt_clone = opt_path.clone();
+        let recalc_clone = recalc_path.clone();
+        let write_res = tokio::task::spawn_blocking(move || {
+            fs::write(&opt_clone, &val_str).map(|()| fs::write(&recalc_clone, "1\n"))
+        })
+        .await;
+        match write_res {
+            Ok(Ok(recalc_res)) => {
                 // Upstream bcachefs opt_change() does not call recalc_capacity() for
                 // dev_readahead, so trigger it explicitly to update VFS bdi->ra_pages live.
-                if let Err(e) = fs::write(&recalc_path, "1\n") {
+                if let Err(e) = recalc_res {
                     warn!(
                         "updated {}={}M but failed to trigger {}: {e}",
                         opt_path.display(),
@@ -1339,11 +1350,14 @@ impl ZonedBackend {
                 *last_applied_mib = Some(target_mib);
                 *last_update = Some(Instant::now());
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 debug!(
                     "skipping bcachefs dev_readahead update ({}): {e}",
                     opt_path.display()
                 );
+            }
+            Err(e) => {
+                debug!("bcachefs dev_readahead spawn_blocking error: {e}");
             }
         }
     }
@@ -1380,10 +1394,19 @@ impl ZonedBackend {
     async fn write_status_file(&self, path: &PathBuf) -> Result<()> {
         let snap = self.status_snapshot().await?;
         let json = serde_json::to_string_pretty(&snap)?;
-        let tmp = path.with_extension("tmp");
-        let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        fs::rename(&tmp, path)?;
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let tmp = path.with_extension("tmp");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })
+        .await??;
         Ok(())
     }
 }

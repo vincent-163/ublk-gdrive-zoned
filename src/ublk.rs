@@ -641,7 +641,30 @@ fn run_queue_loop(
                 sent: false,
             };
             rt.spawn(async move {
-                let comp = execute_io(tag, iod, backend, char_file).await;
+                // Hard safety ceiling: no single ublk IO may ever trap a blk_mq
+                // tag indefinitely (e.g. hung network/backpressure).
+                let comp = match tokio::time::timeout(
+                    std::time::Duration::from_secs(270),
+                    execute_io(tag, iod, backend, char_file),
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(_) => {
+                        error!(
+                            "ublk tag {} (op={} sector={} nr={}) timed out after 270s; returning -ETIMEDOUT",
+                            tag,
+                            iod.op_flags & 0xff,
+                            iod.start_sector,
+                            iod.nr_sectors
+                        );
+                        IoCompletion {
+                            tag,
+                            result: -libc::ETIMEDOUT,
+                            zone_append_lba: 0,
+                        }
+                    }
+                };
                 guard.send(comp);
             });
         }

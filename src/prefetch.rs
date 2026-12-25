@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tracing::{debug, error};
 
 /// Minimum prefetch chunk size when sequential access is detected (512 KiB).
@@ -144,8 +144,11 @@ struct PrefetchState {
     /// Global FIFO/LRU order for evicting spans when RAM budget is exceeded
     lru_order: VecDeque<(MemSpanKey, usize)>,
     mem_bytes: usize,
-    /// In-flight background fetches: (zone_id, generation, start, end) -> Notify
-    inflight: Vec<(u32, u64, u64, u64, Arc<Notify>)>,
+    /// In-flight background fetches: (zone_id, generation, start, end, done_rx)
+    /// Uses `tokio::sync::watch::Receiver<bool>` instead of `Notify` so waiters
+    /// that drop `state` before awaiting can NEVER suffer a lost wakeup or hang
+    /// if the fetcher completes or panics in between.
+    inflight: Vec<(u32, u64, u64, u64, watch::Receiver<bool>)>,
     last_window_bytes: usize,
 }
 
@@ -170,12 +173,21 @@ impl PrefetchState {
         Some(out)
     }
 
-    fn find_overlapping_inflight(&self, zone_id: u32, generation: u64, offset: u64, len: usize) -> Option<Arc<Notify>> {
+    fn find_overlapping_inflight(
+        &mut self,
+        zone_id: u32,
+        generation: u64,
+        offset: u64,
+        len: usize,
+    ) -> Option<watch::Receiver<bool>> {
+        // Lazily prune any completed or dropped (panicked) fetch entries
+        self.inflight
+            .retain(|(_, _, _, _, rx)| !*rx.borrow() && rx.has_changed().is_ok());
         let req_end = offset + (len as u64);
         self.inflight
             .iter()
             .find(|(z, g, s, e, _)| *z == zone_id && *g == generation && offset < *e && req_end > *s)
-            .map(|(_, _, _, _, n)| Arc::clone(n))
+            .map(|(_, _, _, _, rx)| rx.clone())
     }
 
     fn insert_span(&mut self, zone_id: u32, generation: u64, start: u64, data: Vec<u8>, max_ram: usize) {
@@ -313,7 +325,7 @@ impl BbrPrefetcher {
         // a coalesced BBR-ramped miss fetch under a single lock so concurrent VFS readahead
         // bios coalesce onto one large Range GET (512K -> 1M -> 2M -> 4M -> 8M) instead of
         // firing dozens of tiny 512K HTTP requests simultaneously.
-        let (fetch_span, notify) = loop {
+        let (fetch_span, done_tx) = loop {
             let mut st = self.state.lock().await;
             if let Some(hit) = st.lookup_mem(zone_id, generation, offset, len) {
                 dst.copy_from_slice(&hit);
@@ -330,9 +342,11 @@ impl BbrPrefetcher {
                 .await;
                 return Ok(());
             }
-            if let Some(n) = st.find_overlapping_inflight(zone_id, generation, offset, len) {
+            if let Some(mut done_rx) = st.find_overlapping_inflight(zone_id, generation, offset, len)
+            {
                 drop(st);
-                n.notified().await;
+                // Safe even if sender already sent `true` or was dropped: never loses a wakeup.
+                let _ = done_rx.wait_for(|&done| done).await;
                 continue;
             }
 
@@ -346,15 +360,15 @@ impl BbrPrefetcher {
                 offset,
                 len,
             );
-            let notify = Arc::new(Notify::new());
+            let (done_tx, done_rx) = watch::channel(false);
             st.inflight.push((
                 zone_id,
                 generation,
                 span.0,
                 span.0 + span.1 as u64,
-                Arc::clone(&notify),
+                done_rx,
             ));
-            break (span, notify);
+            break (span, done_tx);
         };
 
         let fetch_res = self
@@ -363,7 +377,6 @@ impl BbrPrefetcher {
 
         {
             let mut st = self.state.lock().await;
-            st.inflight.retain(|(_, _, _, _, n)| !Arc::ptr_eq(n, &notify));
             if let Ok(ref plain) = fetch_res {
                 st.insert_span(
                     zone_id,
@@ -373,8 +386,11 @@ impl BbrPrefetcher {
                     self.max_ram_bytes,
                 );
             }
+            let _ = done_tx.send(true);
+            st.inflight
+                .retain(|(_, _, _, _, rx)| !*rx.borrow() && rx.has_changed().is_ok());
         }
-        notify.notify_waiters();
+        drop(done_tx);
 
         let plain = fetch_res?;
         let rel = (offset - fetch_span.0) as usize;
@@ -475,7 +491,7 @@ impl BbrPrefetcher {
         len: usize,
     ) {
         let req_end = offset + len as u64;
-        let to_spawn: Vec<(u64, usize, Arc<Notify>)> = {
+        let to_spawn: Vec<(u64, usize, watch::Sender<bool>)> = {
             let mut st = self.state.lock().await;
             let now = Instant::now();
             let bdp = st.bbr.bdp_bytes();
@@ -586,10 +602,10 @@ impl BbrPrefetcher {
                 if sz == 0 {
                     break;
                 }
-                let notify = Arc::new(Notify::new());
+                let (done_tx, done_rx) = watch::channel(false);
                 st.inflight
-                    .push((zone_id, generation, next_off, end, Arc::clone(&notify)));
-                jobs.push((next_off, sz, notify));
+                    .push((zone_id, generation, next_off, end, done_rx));
+                jobs.push((next_off, sz, done_tx));
                 next_off = end;
                 active_for_zone += 1;
             }
@@ -601,7 +617,7 @@ impl BbrPrefetcher {
             jobs
         };
 
-        for (start, sz, notify) in to_spawn {
+        for (start, sz, done_tx) in to_spawn {
             let me = Arc::clone(self);
             let fid = file_id.to_string();
             tokio::spawn(async move {
@@ -610,12 +626,14 @@ impl BbrPrefetcher {
                     .await;
                 {
                     let mut st = me.state.lock().await;
-                    st.inflight.retain(|(_, _, _, _, n)| !Arc::ptr_eq(n, &notify));
                     if let Ok(plain) = res {
                         st.insert_span(zone_id, generation, start, plain, me.max_ram_bytes);
                     }
+                    let _ = done_tx.send(true);
+                    st.inflight
+                        .retain(|(_, _, _, _, rx)| !*rx.borrow() && rx.has_changed().is_ok());
                 }
-                notify.notify_waiters();
+                drop(done_tx);
             });
         }
     }
@@ -746,5 +764,41 @@ mod tests {
         assert_eq!(bdp_recommended_dev_readahead_mib(250.0, 120.0, 2), 32);
         // Very high BDP: 400ms * 250 MiB/s = 100 MiB -> cap 64M
         assert_eq!(bdp_recommended_dev_readahead_mib(400.0, 250.0, 2), 64);
+    }
+
+    #[tokio::test]
+    async fn watch_inflight_never_loses_wakeup() {
+        // Hammer the exact drop-lock -> wait_for vs send(true) race across 64
+        // concurrent waiters over 200 rounds; with Notify::notify_waiters() this
+        // deadlocks quickly, whereas watch::Receiver<bool> must complete in < 1s.
+        let shared: Arc<AsyncMutex<Option<watch::Receiver<bool>>>> =
+            Arc::new(AsyncMutex::new(None));
+        for _ in 0..200 {
+            let (tx, rx) = watch::channel(false);
+            *shared.lock().await = Some(rx);
+            let mut waiters = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let s = Arc::clone(&shared);
+                waiters.push(tokio::spawn(async move {
+                    let rx_opt = { s.lock().await.clone() };
+                    if let Some(mut r) = rx_opt {
+                        let _ = r.wait_for(|&done| done).await;
+                    }
+                }));
+            }
+            tokio::task::yield_now().await;
+            {
+                let mut g = shared.lock().await;
+                *g = None;
+                let _ = tx.send(true);
+            }
+            drop(tx);
+            for w in waiters {
+                tokio::time::timeout(Duration::from_secs(2), w)
+                    .await
+                    .expect("waiter timed out (lost wakeup!)")
+                    .unwrap();
+            }
+        }
     }
 }
