@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
@@ -69,12 +70,99 @@ pub struct UploadedObject {
     pub encrypted_size: u64,
 }
 
+struct TokenBucketInner {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Debt-based (GCRA) smooth token bucket for Google Drive Range GET pacing.
+///
+/// Assigns evenly-spaced departure slots under a brief `std::sync::Mutex` and
+/// releases the lock before sleeping, preventing thundering-herd wakeups and
+/// eliminating 403/429 backoff sawtooth read-throughput jitter.
+pub struct ReadTokenBucket {
+    rate_rps: f64,
+    burst: f64,
+    inner: StdMutex<TokenBucketInner>,
+    waits_total: AtomicU64,
+    wait_ms_total: AtomicU64,
+}
+
+impl ReadTokenBucket {
+    pub fn new(rate_rps: f64, burst: f64) -> Self {
+        let burst = burst.max(1.0);
+        Self {
+            rate_rps: rate_rps.max(0.0),
+            burst,
+            inner: StdMutex::new(TokenBucketInner {
+                tokens: burst,
+                last_refill: Instant::now(),
+            }),
+            waits_total: AtomicU64::new(0),
+            wait_ms_total: AtomicU64::new(0),
+        }
+    }
+
+    /// Reserve 1 read token and return the exact sleep duration (if any) before
+    /// sending the HTTP request. Never holds the lock while waiting.
+    fn reserve(&self) -> Duration {
+        if self.rate_rps <= 0.0 {
+            return Duration::ZERO;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(g.last_refill).as_secs_f64();
+        g.last_refill = now;
+        g.tokens = (g.tokens + elapsed * self.rate_rps).min(self.burst);
+        g.tokens -= 1.0;
+        if g.tokens >= 0.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((-g.tokens) / self.rate_rps)
+        }
+    }
+
+    pub async fn acquire(&self) {
+        let wait = self.reserve();
+        if !wait.is_zero() {
+            self.waits_total.fetch_add(1, Ordering::Relaxed);
+            self.wait_ms_total
+                .fetch_add(wait.as_millis() as u64, Ordering::Relaxed);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// Drain a small number of tokens when Google Drive returns 429/403 rate-limit
+    /// so concurrent readers gently back off together instead of piling on.
+    pub fn penalize(&self, tokens: f64) {
+        if self.rate_rps <= 0.0 || tokens <= 0.0 {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(g.last_refill).as_secs_f64();
+        g.last_refill = now;
+        g.tokens = (g.tokens + elapsed * self.rate_rps).min(self.burst);
+        // Clamp debt to 10s worth of tokens so a burst of 429s cannot stall indefinitely
+        let min_tokens = -(self.rate_rps * 10.0);
+        g.tokens = (g.tokens - tokens).max(min_tokens);
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.waits_total.load(Ordering::Relaxed),
+            self.wait_ms_total.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub struct GDriveClient {
     http: Client,
     oauth: Mutex<OAuthCreds>,
     folder_ids: Mutex<HashMap<String, String>>,
     create_gate: Mutex<Instant>,
     min_create_interval: Duration,
+    read_limiter: ReadTokenBucket,
     root_folder_name: String,
     state: Arc<StateStore>,
 }
@@ -85,6 +173,8 @@ impl GDriveClient {
         remote_name: &str,
         root_folder_name: &str,
         min_create_interval_ms: u64,
+        read_rate_limit_rps: f64,
+        read_rate_burst: f64,
         state: Arc<StateStore>,
     ) -> Result<Self> {
         let creds = parse_rclone_section(rclone_conf, remote_name)?;
@@ -103,9 +193,14 @@ impl GDriveClient {
             folder_ids: Mutex::new(HashMap::new()),
             create_gate: Mutex::new(Instant::now() - Duration::from_secs(10)),
             min_create_interval: Duration::from_millis(min_create_interval_ms),
+            read_limiter: ReadTokenBucket::new(read_rate_limit_rps, read_rate_burst),
             root_folder_name: root_folder_name.to_string(),
             state,
         })
+    }
+
+    pub fn read_limiter_stats(&self) -> (u64, u64) {
+        self.read_limiter.stats()
     }
 
     async fn bearer_token(&self) -> Result<String> {
@@ -481,6 +576,9 @@ impl GDriveClient {
             let fid = file_id.to_string();
             let rh = range_hdr.clone();
             async move {
+                // Pace BEFORE starting `t0` so local token-bucket wait never skews
+                // BBR's network TTFB (RTprop) estimator.
+                self.read_limiter.acquire().await;
                 let token = self.bearer_token().await?;
                 let t0 = Instant::now();
                 let resp = self
@@ -615,6 +713,9 @@ impl GDriveClient {
             if body.contains("uploadQuotaExceeded") || body.contains("dailyLimitExceeded") {
                 bail!("QUOTA_EXCEEDED:{status}:{body}");
             }
+            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
+                self.read_limiter.penalize(4.0);
+            }
             bail!("RETRYABLE:{status}:{body}");
         }
         bail!("PERMANENT:{status}:{body}");
@@ -708,4 +809,58 @@ fn parse_rclone_section(path: &Path, section: &str) -> Result<OAuthCreds> {
         access_token: tok.access_token,
         expiry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadTokenBucket;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn token_bucket_disabled_when_zero() {
+        let tb = ReadTokenBucket::new(0.0, 4.0);
+        for _ in 0..100 {
+            assert_eq!(tb.reserve(), Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn token_bucket_burst_then_smooth_spacing() {
+        let tb = ReadTokenBucket::new(20.0, 3.0);
+        // First 3 tokens pass immediately (burst = 3)
+        assert_eq!(tb.reserve(), Duration::ZERO);
+        assert_eq!(tb.reserve(), Duration::ZERO);
+        assert_eq!(tb.reserve(), Duration::ZERO);
+
+        // Next 3 tokens get strictly spaced GCRA departure delays (~50ms, ~100ms, ~150ms)
+        let w1 = tb.reserve();
+        let w2 = tb.reserve();
+        let w3 = tb.reserve();
+        assert!(w1 >= Duration::from_millis(35) && w1 <= Duration::from_millis(60), "w1={w1:?}");
+        assert!(w2 >= Duration::from_millis(85) && w2 <= Duration::from_millis(110), "w2={w2:?}");
+        assert!(w3 >= Duration::from_millis(135) && w3 <= Duration::from_millis(160), "w3={w3:?}");
+    }
+
+    #[tokio::test]
+    async fn token_bucket_paces_sustained_rate() {
+        let tb = ReadTokenBucket::new(50.0, 2.0); // 1 req / 20ms, burst 2
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            tb.acquire().await;
+        }
+        // 2 immediate + 4 paced at 20ms each => >= ~70ms
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= Duration::from_millis(65), "elapsed={elapsed:?}");
+        let (waits, wait_ms) = tb.stats();
+        assert!(waits >= 3, "waits={waits}");
+        assert!(wait_ms >= 50, "wait_ms={wait_ms}");
+    }
+
+    #[test]
+    fn token_bucket_penalize_adds_bounded_delay() {
+        let tb = ReadTokenBucket::new(20.0, 4.0);
+        tb.penalize(6.0); // drops from 4.0 -> -2.0 => next reserve is -3.0 => 150ms
+        let w = tb.reserve();
+        assert!(w >= Duration::from_millis(135) && w <= Duration::from_millis(165), "w={w:?}");
+    }
 }

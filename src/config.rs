@@ -85,6 +85,16 @@ pub enum Command {
         /// Bounded in-RAM sliding prefetch buffer for BBR adaptive sequential cold reads (MiB)
         #[arg(long, default_value_t = 128)]
         prefetch_ram_mib: usize,
+
+        /// Sustained Google Drive Range GET rate limit in requests/sec (0 = unlimited).
+        /// Default 20.0 req/s (1200 reads/min) stays safely below Google Drive's
+        /// 325,000 quota units/min per-user cap (1625 reads/min) to prevent 403/429 jitter.
+        #[arg(long, default_value_t = 20.0)]
+        read_rate_limit_rps: f64,
+
+        /// Token-bucket burst size for Google Drive Range GET pacing
+        #[arg(long, default_value_t = 12.0)]
+        read_rate_burst: f64,
     },
 
     /// Start the ublk zoned block device daemon
@@ -112,6 +122,14 @@ pub enum Command {
         /// Override max upload speed (MiB/s) at runtime
         #[arg(long)]
         max_upload_mibs: Option<f64>,
+
+        /// Override Google Drive Range GET token-bucket rate limit (req/s, 0 = unlimited)
+        #[arg(long)]
+        read_rate_limit_rps: Option<f64>,
+
+        /// Override Google Drive Range GET token-bucket burst size
+        #[arg(long)]
+        read_rate_burst: Option<f64>,
 
         /// Block device IO timeout in milliseconds (set via sysfs)
         #[arg(long, default_value_t = 300_000)]
@@ -158,10 +176,22 @@ pub struct DaemonConfig {
     pub read_chunk_kib: u64,
     #[serde(default = "default_prefetch_ram_mib")]
     pub prefetch_ram_mib: usize,
+    #[serde(default = "default_read_rate_limit_rps")]
+    pub read_rate_limit_rps: f64,
+    #[serde(default = "default_read_rate_burst")]
+    pub read_rate_burst: f64,
 }
 
 fn default_prefetch_ram_mib() -> usize {
     128
+}
+
+fn default_read_rate_limit_rps() -> f64 {
+    20.0
+}
+
+fn default_read_rate_burst() -> f64 {
+    12.0
 }
 
 impl DaemonConfig {
@@ -190,6 +220,18 @@ impl DaemonConfig {
         }
         if self.read_chunk_kib == 0 || self.read_chunk_kib % 64 != 0 {
             bail!("read_chunk_kib ({}) must be a positive multiple of 64 KiB", self.read_chunk_kib);
+        }
+        if !self.read_rate_limit_rps.is_finite() || self.read_rate_limit_rps < 0.0 {
+            bail!(
+                "read_rate_limit_rps ({}) must be finite and >= 0",
+                self.read_rate_limit_rps
+            );
+        }
+        if !self.read_rate_burst.is_finite() || self.read_rate_burst < 1.0 {
+            bail!(
+                "read_rate_burst ({}) must be finite and >= 1.0",
+                self.read_rate_burst
+            );
         }
         Ok(())
     }

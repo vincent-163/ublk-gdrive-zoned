@@ -1448,6 +1448,9 @@ impl ZonedBackend {
         snap.bbr_dev_readahead_mib = self.bbr_dev_readahead_mib.load(Ordering::Relaxed);
         snap.prefetch_hits_total = pf_hits;
         snap.prefetch_ram_bytes = pf_ram;
+        let (rl_waits, rl_wait_ms) = self.gdrive.read_limiter_stats();
+        snap.read_rate_waits_total = rl_waits;
+        snap.read_rate_wait_ms_total = rl_wait_ms;
         Ok(snap)
     }
 

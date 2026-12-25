@@ -82,6 +82,9 @@ pub struct StatusSnapshot {
     pub bbr_dev_readahead_mib: u64,
     pub prefetch_hits_total: u64,
     pub prefetch_ram_bytes: usize,
+    pub read_rate_limit_rps: f64,
+    pub read_rate_waits_total: u64,
+    pub read_rate_wait_ms_total: u64,
 }
 
 pub struct StateStore {
@@ -518,6 +521,9 @@ impl StateStore {
             bbr_dev_readahead_mib: 0,
             prefetch_hits_total: 0,
             prefetch_ram_bytes: 0,
+            read_rate_limit_rps: cfg.read_rate_limit_rps,
+            read_rate_waits_total: 0,
+            read_rate_wait_ms_total: 0,
         })
     }
 
@@ -570,6 +576,8 @@ mod tests {
             read_cache_gib: 1.0,
             read_chunk_kib: 1024,
             prefetch_ram_mib: 64,
+            read_rate_limit_rps: 20.0,
+            read_rate_burst: 12.0,
         };
         let store = StateStore::open(&tmp).unwrap();
         store.init_zones(&cfg).unwrap();

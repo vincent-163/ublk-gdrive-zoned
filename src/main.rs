@@ -57,6 +57,8 @@ async fn main() -> Result<()> {
             read_cache_gib,
             read_chunk_kib,
             prefetch_ram_mib,
+            read_rate_limit_rps,
+            read_rate_burst,
         } => {
             let cfg = DaemonConfig {
                 zone_size_mib,
@@ -75,6 +77,8 @@ async fn main() -> Result<()> {
                 read_cache_gib,
                 read_chunk_kib,
                 prefetch_ram_mib,
+                read_rate_limit_rps,
+                read_rate_burst,
             };
             cfg.validate()?;
             fs::create_dir_all(&data_dir)?;
@@ -102,6 +106,8 @@ async fn main() -> Result<()> {
                 &cfg.rclone_remote,
                 &cfg.remote_folder,
                 cfg.min_create_interval_ms,
+                cfg.read_rate_limit_rps,
+                cfg.read_rate_burst,
                 Arc::clone(&state),
             )?;
             let root_id = gdrive.ensure_layout().await?;
@@ -126,6 +132,8 @@ async fn main() -> Result<()> {
             status_file,
             daily_upload_limit_gib,
             max_upload_mibs,
+            read_rate_limit_rps,
+            read_rate_burst,
             io_timeout_ms,
         } => {
             let mut cfg = load_config(&data_dir)?;
@@ -135,11 +143,22 @@ async fn main() -> Result<()> {
             if let Some(v) = max_upload_mibs {
                 cfg.max_upload_mibs = v;
             }
+            if let Some(v) = read_rate_limit_rps {
+                cfg.read_rate_limit_rps = v;
+            }
+            if let Some(v) = read_rate_burst {
+                cfg.read_rate_burst = v;
+            }
             cfg.validate()?;
 
             // Mandatory encryption check: refuse to start if master key is absent/invalid
             let master_key = Arc::new(MasterKey::load(&cfg.key_file)?);
-            info!("loaded mandatory 256-bit encryption key from {}", cfg.key_file.display());
+            info!(
+                "loaded mandatory 256-bit encryption key from {} (read token bucket: {:.1} req/s, burst {:.1})",
+                cfg.key_file.display(),
+                cfg.read_rate_limit_rps,
+                cfg.read_rate_burst
+            );
 
             let state = Arc::new(StateStore::open(&data_dir)?);
             let gdrive = Arc::new(GDriveClient::from_rclone_conf(
@@ -147,6 +166,8 @@ async fn main() -> Result<()> {
                 &cfg.rclone_remote,
                 &cfg.remote_folder,
                 cfg.min_create_interval_ms,
+                cfg.read_rate_limit_rps,
+                cfg.read_rate_burst,
                 Arc::clone(&state),
             )?);
 
