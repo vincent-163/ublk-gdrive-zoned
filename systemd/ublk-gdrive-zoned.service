@@ -1,8 +1,7 @@
 [Unit]
 Description=Encrypted Google Drive Zoned Block Device (ublk UBLK_F_ZONED)
 After=network-online.target bcachefs-local-loop.service
-Wants=network-online.target
-Requires=bcachefs-local-loop.service
+Wants=network-online.target bcachefs-local-loop.service
 
 [Service]
 Type=simple
