@@ -17,7 +17,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 fn load_config(data_dir: &Path) -> Result<DaemonConfig> {
@@ -54,7 +54,6 @@ async fn main() -> Result<()> {
             daily_upload_limit_gib,
             max_upload_mibs,
             min_create_interval_ms,
-            max_staging_gib,
             read_cache_gib,
             read_chunk_kib,
             prefetch_ram_mib,
@@ -74,7 +73,6 @@ async fn main() -> Result<()> {
                 daily_upload_limit_gib,
                 max_upload_mibs,
                 min_create_interval_ms,
-                max_staging_gib,
                 read_cache_gib,
                 read_chunk_kib,
                 prefetch_ram_mib,
@@ -84,7 +82,6 @@ async fn main() -> Result<()> {
             cfg.validate()?;
             fs::create_dir_all(&data_dir)?;
             fs::create_dir_all(data_dir.join("conv"))?;
-            fs::create_dir_all(data_dir.join("staging"))?;
             fs::create_dir_all(data_dir.join("cache"))?;
 
             let created = MasterKey::create_if_missing(&key_file)?;
@@ -101,6 +98,14 @@ async fn main() -> Result<()> {
             let state = Arc::new(StateStore::open(&data_dir)?);
             state.init_zones(&cfg)?;
 
+            // Preallocate fixed-size staging.bin = max_active_zones * zone_size_bytes
+            backend::ensure_staging_file(
+                &state.staging_file_path(),
+                cfg.staging_capacity_bytes(),
+                None,
+                cfg.staging_slot_count(),
+            )?;
+
             // Verify Google Drive credentials and create remote folder tree
             let gdrive = GDriveClient::from_rclone_conf(
                 &cfg.rclone_conf,
@@ -113,12 +118,16 @@ async fn main() -> Result<()> {
             )?;
             let root_id = gdrive.ensure_layout().await?;
             info!(
-                "initialized ublk-gdrive-zoned at {}: {} zones x {} MiB ({:.2} GiB), conv_zones={}, remote_folder={} (id={}), daily_limit={:.1} GiB",
+                "initialized ublk-gdrive-zoned at {}: {} zones x {} MiB ({:.2} GiB), conv_zones={}, max_open={}, max_active={}, staging.bin={:.2} GiB ({} slots), remote_folder={} (id={}), daily_limit={:.1} GiB",
                 data_dir.display(),
                 cfg.nr_zones,
                 cfg.zone_size_mib,
                 (cfg.nr_zones as f64 * cfg.zone_size_mib as f64) / 1024.0,
                 cfg.conv_zones,
+                cfg.max_open_zones,
+                cfg.max_active_zones,
+                cfg.staging_capacity_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                cfg.staging_slot_count(),
                 cfg.remote_folder,
                 root_id,
                 cfg.daily_upload_limit_gib
@@ -217,10 +226,14 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Stop ublk first so kernel flushes & stops issuing new IO.
+            // Stop ublk first so kernel flushes & stops issuing new IO, then force a final
+            // flush to persist active SWR wp_sector/valid_bytes to SQLite before shutdown.
             // Dirty conv & incomplete SWR zones stay strictly local on SSD;
             // use `migrate-pack` explicitly when moving to another machine.
             runner.stop()?;
+            if let Err(errno) = backend.handle_flush().await {
+                warn!("final handle_flush() during shutdown failed with errno {}", errno);
+            }
             backend.request_shutdown();
             tokio::time::sleep(Duration::from_millis(500)).await;
             info!("ublk-gdrive-zoned exited cleanly");
@@ -327,14 +340,6 @@ async fn main() -> Result<()> {
         Command::Status { data_dir } => {
             let cfg = load_config(&data_dir)?;
             let state = StateStore::open(&data_dir)?;
-            let mut staging_bytes = 0u64;
-            if let Ok(rd) = fs::read_dir(data_dir.join("staging")) {
-                for e in rd.flatten() {
-                    if let Ok(md) = e.metadata() {
-                        staging_bytes += md.len();
-                    }
-                }
-            }
             let mut cache_bytes = 0u64;
             if let Ok(rd) = fs::read_dir(data_dir.join("cache")) {
                 for e in rd.flatten() {
@@ -343,7 +348,19 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            let snap = state.summary(&cfg, staging_bytes, cache_bytes, false, 0, 0, 0, 0)?;
+            let mut snap = state.summary(&cfg, None, None, cache_bytes, false, 0, 0, 0, 0)?;
+            // Backward-compatible fallback when inspecting an unmigrated legacy data_dir
+            if snap.staging_slots_used == 0 && snap.staging_bytes == 0 {
+                if let Ok(rd) = fs::read_dir(data_dir.join("staging")) {
+                    let mut legacy_bytes = 0u64;
+                    for e in rd.flatten() {
+                        if let Ok(md) = e.metadata() {
+                            legacy_bytes += md.len();
+                        }
+                    }
+                    snap.staging_bytes = legacy_bytes;
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&snap)?);
             Ok(())
         }
@@ -372,7 +389,7 @@ async fn main() -> Result<()> {
             let state = StateStore::open(&data_dir)?;
             let deadline = Instant::now() + Duration::from_secs(timeout_secs);
             loop {
-                let snap = state.summary(&cfg, 0, 0, false, 0, 0, 0, 0)?;
+                let snap = state.summary(&cfg, None, None, 0, false, 0, 0, 0, 0)?;
                 if snap.staging_pending_upload == 0 && snap.pending_deletes == 0 {
                     println!(
                         "DRAINED: cloud_committed={} upload_used_24h_mib={:.2}",

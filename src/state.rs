@@ -45,6 +45,7 @@ pub struct ZoneRecord {
     pub encrypted_size: u64,
     pub gdrive_file_id: Option<String>,
     pub gdrive_md5: Option<String>,
+    pub staging_slot: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,8 @@ pub struct StatusSnapshot {
     pub nr_zones: u32,
     pub conv_zones: u32,
     pub zone_size_mib: u64,
+    pub max_open_zones: u32,
+    pub max_active_zones: u32,
     pub empty_zones: u32,
     pub open_zones: u32,
     pub closed_zones: u32,
@@ -72,6 +75,9 @@ pub struct StatusSnapshot {
     pub upload_limit_24h_bytes: u64,
     pub quota_throttled: bool,
     pub staging_bytes: u64,
+    pub staging_capacity_bytes: u64,
+    pub staging_slots_total: u32,
+    pub staging_slots_used: u32,
     pub read_cache_bytes: u64,
     pub cloud_reads_total: u64,
     pub cache_hits_total: u64,
@@ -123,7 +129,8 @@ impl StateStore {
                 valid_bytes    INTEGER NOT NULL,
                 encrypted_size INTEGER NOT NULL,
                 gdrive_file_id TEXT,
-                gdrive_md5     TEXT
+                gdrive_md5     TEXT,
+                staging_slot   INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS upload_ledger (
@@ -147,6 +154,21 @@ impl StateStore {
             );
             "#,
         )?;
+        // Idempotent schema migration for existing state.db created before single-file staging.bin
+        {
+            let mut has_staging_slot = false;
+            let mut stmt = conn.prepare("PRAGMA table_info(zones)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "staging_slot" {
+                    has_staging_slot = true;
+                    break;
+                }
+            }
+            if !has_staging_slot {
+                conn.execute("ALTER TABLE zones ADD COLUMN staging_slot INTEGER", [])?;
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_path_buf(),
@@ -163,8 +185,8 @@ impl StateStore {
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO zones (zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5)
-                 VALUES (?1, ?2, ?3, ?4, 1, 0, 0, 0, NULL, NULL)",
+                "INSERT INTO zones (zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5, staging_slot)
+                 VALUES (?1, ?2, ?3, ?4, 1, 0, 0, 0, NULL, NULL, NULL)",
             )?;
             for z in 0..cfg.nr_zones {
                 let is_conv = z < cfg.conv_zones;
@@ -193,7 +215,7 @@ impl StateStore {
     pub fn load_all_zones(&self) -> Result<Vec<ZoneRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5
+            "SELECT zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5, staging_slot
              FROM zones ORDER BY zone_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -208,6 +230,7 @@ impl StateStore {
                 encrypted_size: r.get::<_, i64>(7)? as u64,
                 gdrive_file_id: r.get(8)?,
                 gdrive_md5: r.get(9)?,
+                staging_slot: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
             })
         })?;
         let mut out = Vec::new();
@@ -221,7 +244,7 @@ impl StateStore {
     pub fn get_zone(&self, zone_id: u32) -> Result<ZoneRecord> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5
+            "SELECT zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5, staging_slot
              FROM zones WHERE zone_id = ?1",
             params![zone_id],
             |r| {
@@ -236,6 +259,7 @@ impl StateStore {
                     encrypted_size: r.get::<_, i64>(7)? as u64,
                     gdrive_file_id: r.get(8)?,
                     gdrive_md5: r.get(9)?,
+                    staging_slot: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
                 })
             },
         )
@@ -245,7 +269,7 @@ impl StateStore {
     pub fn update_zone(&self, rec: &ZoneRecord) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE zones SET cond=?2, wp_sector=?3, generation=?4, storage=?5, valid_bytes=?6, encrypted_size=?7, gdrive_file_id=?8, gdrive_md5=?9
+            "UPDATE zones SET cond=?2, wp_sector=?3, generation=?4, storage=?5, valid_bytes=?6, encrypted_size=?7, gdrive_file_id=?8, gdrive_md5=?9, staging_slot=?10
              WHERE zone_id=?1",
             params![
                 rec.zone_id,
@@ -257,8 +281,75 @@ impl StateStore {
                 rec.encrypted_size as i64,
                 rec.gdrive_file_id,
                 rec.gdrive_md5,
+                rec.staging_slot.map(|s| s as i64),
             ],
         )?;
+        Ok(())
+    }
+
+    /// Persist a batch of ZoneRecords in a single atomic SQLite transaction.
+    pub fn update_zones_batch(&self, recs: &[ZoneRecord]) -> Result<()> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE zones SET cond=?2, wp_sector=?3, generation=?4, storage=?5, valid_bytes=?6, encrypted_size=?7, gdrive_file_id=?8, gdrive_md5=?9, staging_slot=?10
+                 WHERE zone_id=?1",
+            )?;
+            for rec in recs {
+                stmt.execute(params![
+                    rec.zone_id,
+                    rec.cond as i64,
+                    rec.wp_sector as i64,
+                    rec.generation as i64,
+                    rec.storage as i64,
+                    rec.valid_bytes as i64,
+                    rec.encrypted_size as i64,
+                    rec.gdrive_file_id,
+                    rec.gdrive_md5,
+                    rec.staging_slot.map(|s| s as i64),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Monotonically advance `wp_sector` / `valid_bytes` for active local-only SWR zones
+    /// during `handle_flush()` in a single transaction, without ever clobbering concurrent
+    /// `ZONE_RESET`, `FULL`/`FINISH`, or `CloudCommitted` transitions.
+    pub fn flush_active_zones_batch(&self, recs: &[ZoneRecord]) -> Result<()> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE zones
+                    SET wp_sector = MAX(wp_sector, ?2),
+                        valid_bytes = MAX(valid_bytes, ?3)
+                  WHERE zone_id = ?1
+                    AND generation = ?4
+                    AND storage = 0
+                    AND staging_slot IS NOT NULL",
+            )?;
+            for rec in recs {
+                if rec.is_conv || rec.storage != StorageState::LocalOnly || rec.staging_slot.is_none() {
+                    continue;
+                }
+                stmt.execute(params![
+                    rec.zone_id,
+                    rec.wp_sector as i64,
+                    rec.valid_bytes as i64,
+                    rec.generation as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -277,7 +368,7 @@ impl StateStore {
         )?;
         let new_gen = (old_gen as u64) + 1;
         tx.execute(
-            "UPDATE zones SET cond=?2, wp_sector=?3, generation=?4, storage=0, valid_bytes=0, encrypted_size=0, gdrive_file_id=NULL, gdrive_md5=NULL
+            "UPDATE zones SET cond=?2, wp_sector=?3, generation=?4, storage=0, valid_bytes=0, encrypted_size=0, gdrive_file_id=NULL, gdrive_md5=NULL, staging_slot=NULL
              WHERE zone_id=?1",
             params![zone_id, ZONE_COND_EMPTY as i64, zone_start_sector as i64, new_gen as i64],
         )?;
@@ -294,7 +385,7 @@ impl StateStore {
     pub fn list_pending_uploads(&self) -> Result<Vec<ZoneRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5
+            "SELECT zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, gdrive_file_id, gdrive_md5, staging_slot
              FROM zones WHERE is_conv = 0 AND storage = 1 ORDER BY zone_id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -309,6 +400,7 @@ impl StateStore {
                 encrypted_size: r.get::<_, i64>(7)? as u64,
                 gdrive_file_id: r.get(8)?,
                 gdrive_md5: r.get(9)?,
+                staging_slot: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
             })
         })?;
         let mut out = Vec::new();
@@ -328,7 +420,7 @@ impl StateStore {
     ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
-            "UPDATE zones SET storage=2, gdrive_file_id=?3, gdrive_md5=?4, encrypted_size=?5
+            "UPDATE zones SET storage=2, gdrive_file_id=?3, gdrive_md5=?4, encrypted_size=?5, staging_slot=NULL
              WHERE zone_id=?1 AND generation=?2 AND storage=1",
             params![zone_id, expected_gen as i64, file_id, md5, encrypted_size as i64],
         )?;
@@ -461,7 +553,8 @@ impl StateStore {
     pub fn summary(
         &self,
         cfg: &DaemonConfig,
-        staging_bytes: u64,
+        staging_bytes_override: Option<u64>,
+        staging_slots_used_override: Option<u32>,
         read_cache_bytes: u64,
         quota_throttled: bool,
         cloud_reads_total: u64,
@@ -477,6 +570,8 @@ impl StateStore {
         let mut pending_up = 0u32;
         let mut cloud_ok = 0u32;
         let mut cloud_bytes = 0u64;
+        let mut db_staging_bytes = 0u64;
+        let mut db_staging_slots_used = 0u32;
 
         for z in &zones {
             if z.is_conv {
@@ -488,6 +583,10 @@ impl StateStore {
                 ZONE_COND_CLOSED => closed += 1,
                 ZONE_COND_FULL => full += 1,
                 _ => {}
+            }
+            if z.staging_slot.is_some() {
+                db_staging_slots_used += 1;
+                db_staging_bytes += z.valid_bytes;
             }
             match z.storage {
                 StorageState::StagingPendingUpload => pending_up += 1,
@@ -504,6 +603,8 @@ impl StateStore {
             nr_zones: cfg.nr_zones,
             conv_zones: cfg.conv_zones,
             zone_size_mib: cfg.zone_size_mib,
+            max_open_zones: cfg.max_open_zones,
+            max_active_zones: cfg.max_active_zones,
             empty_zones: empty,
             open_zones: open,
             closed_zones: closed,
@@ -515,7 +616,10 @@ impl StateStore {
             upload_used_24h_bytes: used_24h,
             upload_limit_24h_bytes: cfg.daily_upload_limit_bytes(),
             quota_throttled,
-            staging_bytes,
+            staging_bytes: staging_bytes_override.unwrap_or(db_staging_bytes),
+            staging_capacity_bytes: cfg.staging_capacity_bytes(),
+            staging_slots_total: cfg.staging_slot_count(),
+            staging_slots_used: staging_slots_used_override.unwrap_or(db_staging_slots_used),
             read_cache_bytes,
             cloud_reads_total,
             cache_hits_total,
@@ -537,6 +641,12 @@ impl StateStore {
         self.data_dir.join("conv").join(format!("conv_{zone_id:06x}.raw"))
     }
 
+    pub fn staging_file_path(&self) -> PathBuf {
+        self.data_dir.join("staging.bin")
+    }
+
+    /// Legacy per-zone staging file path (`staging/zone_<hex>.raw`), retained for
+    /// automatic startup migration and legacy compatibility.
     pub fn staging_zone_path(&self, zone_id: u32) -> PathBuf {
         self.data_dir.join("staging").join(format!("zone_{zone_id:06x}.raw"))
     }
@@ -613,8 +723,8 @@ impl StateStore {
             let tx = conn.transaction()?;
             {
                 let mut stmt = tx.prepare(
-                    "INSERT INTO zones (zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size)
-                     VALUES (?1, 0, ?2, ?3, 1, 0, 0, 0)",
+                    "INSERT INTO zones (zone_id, is_conv, cond, wp_sector, generation, storage, valid_bytes, encrypted_size, staging_slot)
+                     VALUES (?1, 0, ?2, ?3, 1, 0, 0, 0, NULL)",
                 )?;
                 for z in old_nr_zones..new_nr_zones {
                     let start_sec = (z as u64) * zone_sectors;
@@ -650,7 +760,6 @@ mod tests {
             daily_upload_limit_gib: 1.0,
             max_upload_mibs: 0.0,
             min_create_interval_ms: 100,
-            max_staging_gib: 4.0,
             read_cache_gib: 1.0,
             read_chunk_kib: 1024,
             prefetch_ram_mib: 64,
@@ -667,19 +776,23 @@ mod tests {
         assert!(store.quota_wait_duration(256 * 1024 * 1024, gib).unwrap().is_some());
         assert!(store.quota_wait_duration(200 * 1024 * 1024, gib).unwrap().is_none());
 
-        // Zone commit + reset increments generation and enqueues delete
+        // Zone commit + reset clears staging_slot, increments generation and enqueues delete
         let mut z2 = store.get_zone(2).unwrap();
         z2.cond = ZONE_COND_FULL;
         z2.storage = StorageState::StagingPendingUpload;
+        z2.staging_slot = Some(3);
         store.update_zone(&z2).unwrap();
+        assert_eq!(store.get_zone(2).unwrap().staging_slot, Some(3));
         assert!(store
             .mark_zone_cloud_committed(2, 1, "file_abc", "deadbeef", 12345)
             .unwrap());
+        assert_eq!(store.get_zone(2).unwrap().staging_slot, None);
         let (new_gen, old_fid) = store
             .reset_zone_and_enqueue_delete(2, StateStore::zone_start_sector(&cfg, 2))
             .unwrap();
         assert_eq!(new_gen, 2);
         assert_eq!(old_fid.as_deref(), Some("file_abc"));
+        assert_eq!(store.get_zone(2).unwrap().staging_slot, None);
         assert_eq!(store.list_pending_deletes(10).unwrap().len(), 1);
 
         // Shrink fails if a tail zone is non-empty, succeeds once empty

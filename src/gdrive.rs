@@ -70,6 +70,12 @@ pub struct UploadedObject {
     pub encrypted_size: u64,
 }
 
+#[derive(Debug, Clone)]
+pub enum UploadZoneOutcome {
+    Uploaded(UploadedObject),
+    Aborted,
+}
+
 struct TokenBucketInner {
     tokens: f64,
     last_refill: Instant,
@@ -361,11 +367,18 @@ impl GDriveClient {
         Ok(folder_id)
     }
 
-    /// Encrypt a local staging file on-the-fly with mandatory AES-256-GCM chunked AEAD
-    /// and upload it via Google Drive Resumable Upload, verifying returned MD5 & size.
-    pub async fn upload_encrypted_zone(
+    /// Encrypt a local staging slice (`[base_offset, base_offset + valid_bytes)`) on-the-fly
+    /// with mandatory AES-256-GCM chunked AEAD and upload it via Google Drive Resumable Upload,
+    /// verifying returned MD5 & size.
+    ///
+    /// If `abort_check` returns `true` before any chunk read/PUT (e.g. concurrent `ZONE_RESET`
+    /// transitioned the staging slot to `DrainingReset`), upload terminates promptly with
+    /// `UploadZoneOutcome::Aborted` so the slot can be released without reading stale data.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_encrypted_zone<F>(
         &self,
         staging_path: &Path,
+        base_offset: u64,
         zone_id: u32,
         generation: u64,
         is_conv: bool,
@@ -373,7 +386,14 @@ impl GDriveClient {
         master_key: &MasterKey,
         max_upload_mibs: f64,
         existing_file_id_for_update: Option<&str>,
-    ) -> Result<UploadedObject> {
+        abort_check: F,
+    ) -> Result<UploadZoneOutcome>
+    where
+        F: Fn() -> bool,
+    {
+        if abort_check() {
+            return Ok(UploadZoneOutcome::Aborted);
+        }
         let num_chunks = valid_bytes.div_ceil(CRYPTO_CHUNK_PLAIN as u64);
         let encrypted_total = num_chunks * (CRYPTO_CHUNK_CIPHER as u64);
         if encrypted_total == 0 {
@@ -394,6 +414,9 @@ impl GDriveClient {
         // Initiate resumable upload session
         if existing_file_id_for_update.is_none() {
             self.pace_create().await;
+        }
+        if abort_check() {
+            return Ok(UploadZoneOutcome::Aborted);
         }
         let upload_uri = self
             .with_retry("init_resumable", || {
@@ -457,13 +480,23 @@ impl GDriveClient {
         let mut final_entry: Option<DriveFileEntry> = None;
 
         while sent_offset < encrypted_total {
+            if abort_check() {
+                return Ok(UploadZoneOutcome::Aborted);
+            }
             // Fill pending_ct up to UPLOAD_CHUNK_SIZE (or remaining bytes)
             while pending_ct.len() < UPLOAD_CHUNK_SIZE && next_chunk_idx < num_chunks {
+                if abort_check() {
+                    return Ok(UploadZoneOutcome::Aborted);
+                }
                 let plain_off = next_chunk_idx * (CRYPTO_CHUNK_PLAIN as u64);
+                let file_off = base_offset.saturating_add(plain_off);
                 plain_buf.fill(0);
-                if plain_off < file_len {
-                    let to_read = ((file_len - plain_off) as usize).min(CRYPTO_CHUNK_PLAIN);
-                    src.seek(SeekFrom::Start(plain_off))?;
+                if plain_off < valid_bytes && file_off < file_len {
+                    let avail = valid_bytes
+                        .saturating_sub(plain_off)
+                        .min(file_len.saturating_sub(file_off));
+                    let to_read = (avail as usize).min(CRYPTO_CHUNK_PLAIN);
+                    src.seek(SeekFrom::Start(file_off))?;
                     src.read_exact(&mut plain_buf[..to_read])?;
                 }
                 zone_cipher.encrypt_chunk(next_chunk_idx as u32, &plain_buf, &mut pending_ct)?;
@@ -558,11 +591,11 @@ impl GDriveClient {
             local_md5
         );
 
-        Ok(UploadedObject {
+        Ok(UploadZoneOutcome::Uploaded(UploadedObject {
             file_id: entry.id,
             md5_hex: local_md5,
             encrypted_size: encrypted_total,
-        })
+        }))
     }
 
     /// Download an exact inclusive byte range `[start, end_incl]` from a Google Drive file,
@@ -728,12 +761,14 @@ impl GDriveClient {
         .await
     }
 
-    /// Stream-encrypt a local file (first `valid_bytes`) in 64 KiB AES-256-GCM chunks
-    /// directly into `<remote_folder>/meta/<remote_name>` via 16 MiB resumable upload
-    /// (zero extra local temp disk space required).
+    /// Stream-encrypt a local file slice (`[base_offset, base_offset + valid_bytes)`) in
+    /// 64 KiB AES-256-GCM chunks directly into `<remote_folder>/meta/<remote_name>` via
+    /// 16 MiB resumable upload (zero extra local temp disk space required).
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_encrypted_meta_stream(
         &self,
         local_path: &Path,
+        base_offset: u64,
         remote_name: &str,
         zone_id_tag: u32,
         generation: u64,
@@ -808,10 +843,14 @@ impl GDriveClient {
         while sent_offset < encrypted_total {
             while pending_ct.len() < UPLOAD_CHUNK_SIZE && next_chunk_idx < num_chunks {
                 let plain_off = next_chunk_idx * (CRYPTO_CHUNK_PLAIN as u64);
+                let file_off = base_offset.saturating_add(plain_off);
                 plain_buf.fill(0);
-                if plain_off < file_len && plain_off < valid_bytes {
-                    let to_read = ((file_len.min(valid_bytes) - plain_off) as usize).min(CRYPTO_CHUNK_PLAIN);
-                    src.seek(SeekFrom::Start(plain_off))?;
+                if plain_off < valid_bytes && file_off < file_len {
+                    let avail = valid_bytes
+                        .saturating_sub(plain_off)
+                        .min(file_len.saturating_sub(file_off));
+                    let to_read = (avail as usize).min(CRYPTO_CHUNK_PLAIN);
+                    src.seek(SeekFrom::Start(file_off))?;
                     src.read_exact(&mut plain_buf[..to_read])?;
                 }
                 zone_cipher.encrypt_chunk(next_chunk_idx as u32, &plain_buf, &mut pending_ct)?;
@@ -936,6 +975,59 @@ impl GDriveClient {
         out_file.sync_all()?;
         drop(out_file);
         fs::rename(&tmp_path, dst_path)?;
+        Ok(())
+    }
+
+    /// Download and stream-decrypt a chunk-encrypted migration file from Google Drive
+    /// directly into an existing preallocated file (`dst_path`) starting at `base_offset`,
+    /// writing `valid_bytes` and calling `sync_data()`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_encrypted_meta_stream_at(
+        &self,
+        file_id: &str,
+        zone_id_tag: u32,
+        generation: u64,
+        valid_bytes: u64,
+        dst_path: &Path,
+        base_offset: u64,
+        master_key: &MasterKey,
+    ) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let num_chunks = valid_bytes.div_ceil(CRYPTO_CHUNK_PLAIN as u64).max(1);
+        let zc = master_key.zone_cipher(true, zone_id_tag, generation);
+        let out_file = fs::OpenOptions::new().write(true).open(dst_path).with_context(|| {
+            format!(
+                "failed to open preallocated staging file {} for restore",
+                dst_path.display()
+            )
+        })?;
+
+        const BATCH_CHUNKS: u64 = 128;
+        let mut chunk_idx = 0u64;
+        let mut written_plain = 0u64;
+        while chunk_idx < num_chunks {
+            let take = (num_chunks - chunk_idx).min(BATCH_CHUNKS);
+            let c_start = chunk_idx * (CRYPTO_CHUNK_CIPHER as u64);
+            let c_end_incl = (chunk_idx + take) * (CRYPTO_CHUNK_CIPHER as u64) - 1;
+            let ciphertext = self.range_get(file_id, c_start, c_end_incl).await?;
+            let mut plain_batch = Vec::with_capacity((take as usize) * CRYPTO_CHUNK_PLAIN);
+            for i in 0..take {
+                let off = (i as usize) * CRYPTO_CHUNK_CIPHER;
+                zc.decrypt_chunk(
+                    (chunk_idx + i) as u32,
+                    &ciphertext[off..off + CRYPTO_CHUNK_CIPHER],
+                    &mut plain_batch,
+                )?;
+            }
+            let rem_valid = valid_bytes.saturating_sub(written_plain) as usize;
+            let to_write = plain_batch.len().min(rem_valid);
+            if to_write > 0 {
+                out_file.write_all_at(&plain_batch[..to_write], base_offset + written_plain)?;
+                written_plain += to_write as u64;
+            }
+            chunk_idx += take;
+        }
+        out_file.sync_data()?;
         Ok(())
     }
 

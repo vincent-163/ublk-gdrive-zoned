@@ -21,7 +21,7 @@ Designed primarily to pair with zoned-enabled **[bcachefs](https://github.com/vi
 
 - **Google Drive v3 Native Backend, Upload Quota Governor & Read Token Bucket**
   - Reads OAuth2 credentials (`client_id`, `client_secret`, `token`) from an existing `rclone.conf` section and refreshes access tokens automatically over HTTP/2 (`reqwest` + `rustls`).
-  - Sealed (`FULL` / `FINISH`) SWR zones are uploaded asynchronously via 16 MiB chunked Resumable Uploads, verified against Google Drive's `md5Checksum`, and immediately unlinked from local staging.
+  - Sealed (`FULL` / `FINISH`) SWR zones are uploaded asynchronously via 16 MiB chunked Resumable Uploads, verified against Google Drive's `md5Checksum`, and their fixed slot in `<data_dir>/staging.bin` is immediately released for reuse.
   - Built-in **rolling 24-hour upload quota governor** (default `--daily-upload-limit-gib 700` to stay safely under Google Drive's hard 750 GiB/24h upload limit) plus optional bandwidth cap and file-creation rate limiter.
   - Built-in **GCRA debt-based token-bucket read rate limiter** (default `--read-rate-limit-rps 20.0`, `--read-rate-burst 12.0` ≈ `1,200 reads/min` = `240,000` quota units/min, safely below Google Drive's `325,000` quota units/min per-user cap). Smoothly paces concurrent reads without lock-held sleeps or 403/429 backoff sawtooth jitter, and acquires tokens *before* BBR TTFB timing so pacing never skews `RTprop`.
   - `REQ_OP_ZONE_RESET` increments the zone's generation atomically and permanently deletes the obsolete encrypted object from Google Drive (bypassing Trash). Empty zones consume **0 bytes** on Google Drive.
@@ -36,9 +36,10 @@ Designed primarily to pair with zoned-enabled **[bcachefs](https://github.com/vi
   - `migrate-restore` (or `serve --auto-restore`) downloads, verifies, and `fsync`s the bundle onto the new machine and **automatically permanently deletes** the migration bundle from Google Drive once verified locally.
   - `resize --nr-zones <N>` shrinks (or grows) the virtual device geometry after `bcachefs device resize` evacuates and resets tail zones, ensuring Google Drive storage stays strictly bounded within the target capacity.
 
-- **Writeback Deadlock Immunity (`O_DIRECT` + `strict_limit`)**
-  - All local `staging/` and `conv/` writes use 4 KiB-aligned **`O_DIRECT`** to avoid dirtying the host filesystem's page cache.
-  - SQLite zone metadata uses `journal_mode=TRUNCATE` + `synchronous=FULL` + `mmap_size=0`, avoiding `-shm` mmap faults into `balance_dirty_pages()`.
+- **Fixed-Size Preallocated `staging.bin` & Writeback Deadlock Immunity (`O_DIRECT` + `strict_limit`)**
+  - All local SWR staging writes go into a single fixed-size slot pool file `<data_dir>/staging.bin` preallocated via `fallocate(2)` to exact worst-case size `max_active_zones × zone_size_bytes` (default `32 × 256 MiB = 8.0 GiB`). There is no separate `max_staging_gib` knob, eliminating host-disk ENOSPC surprises and staging file fragmentation.
+  - All local `staging.bin` and `conv/` writes use 4 KiB-aligned **`O_DIRECT`** to avoid dirtying the host filesystem's page cache.
+  - SQLite zone metadata uses `journal_mode=TRUNCATE` + `synchronous=FULL` + `mmap_size=0`, avoiding `-shm` mmap faults into `balance_dirty_pages()`, and persists active write pointers atomically on zone transitions, FUA writes, `FLUSH`, and graceful shutdown.
   - Automatically enforces `strict_limit=1` and `max_ratio=40` on `/sys/class/bdi/bcachefs-*`.
 
 ---
@@ -131,6 +132,45 @@ sudo mount -t bcachefs -o noatime,degraded=yes /dev/ublkb0 /mnt/gdrive
 
 ---
 
+## Tuning `max_open_zones`, `max_active_zones` & Fixed `staging.bin` for `bcachefs-tools`
+
+When pairing `ublk-gdrive-zoned` (`zone_size=256M`) with [`vincent-163/bcachefs-tools`](https://github.com/vincent-163/bcachefs-tools) (HM-SMR + `bucket_size=2M` logical sub-buckets + fullest-first multi-zone packing), `ublk-gdrive-zoned` preallocates a single fixed-size slot pool file `<data_dir>/staging.bin` at exact theoretical maximum capacity:
+
+```text
+staging_capacity_bytes = max_active_zones × zone_size_bytes
+```
+
+There is **no independent `--max-staging-gib` option** — setting `max_active_zones` directly fixes both the hardware active-zone ceiling and the exact local SSD footprint of `staging.bin` (default `32 × 256 MiB = 8.0 GiB`).
+
+### Why `max_active_zones == max_open_zones` for `bcachefs`
+
+`bcachefs` never issues `ZONE_CLOSE` on SWR zones (every active non-full zone stays implicitly open until filled or finished), so its effective hardware concurrency limit is `effective_max_open = min(max_open_zones, max_active_zones)`. Setting `max_active_zones > max_open_zones` allocates extra `staging.bin` slots that `bcachefs` cannot use concurrently; therefore **keep `max_active_zones == max_open_zones`** (default **`32` / `32`**).
+
+### Minimum & Recommended Values
+
+- **Hard deadlock-free minimum: `8`** — In `bcachefs-tools`, monotonic watermark reservation (`zoned_open_zones_limit`) holds mathematically for any `effective_max_open >= 2`, while real-world concurrent writes + btree node splits + copygc require a practical safety floor of **`6–8`** open zones (`8` reserves `2.0 GiB` for `staging.bin`).
+- **Practical minimum: `14`** — Matches enterprise ZNS SSDs. Going below `14` forces frequent early `ZONE_FINISH` calls on partially-filled 256 MiB zones: although `ublk-gdrive-zoned` only uploads the written `valid_bytes` prefix (so Google Drive storage and the `700 GiB / 24h` upload quota are **not** wasted on empty tails), excessive early finishes fragment virtual zone space, trigger earlier bcachefs GC, and increase Google Drive object count and file-creation API overhead.
+- **Compact local SSD tier: `16 – 24`** — Uses `4.0 – 6.0 GiB` fixed `staging.bin` while leaving ample room for btree / copygc / reclaim watermarks.
+- **Default & balanced recommendation: `32`** (`--max-open-zones 32 --max-active-zones 32`) — Preallocates **`8.0 GiB`** fixed `staging.bin` and gives `bcachefs` 11 hashed foreground write points plus 10 reserved zones above `normal` for `copygc`, `btree`, `reclaim`, and `interior_updates`.
+- **High-concurrency large NVMe tier: up to `64`** — Preallocates **`16.0 GiB`** fixed `staging.bin` for heavy parallel multi-stream ingest.
+
+### bcachefs Automatic Watermark Scaling Table (`zone_size = 256 MiB`)
+
+`vincent-163/bcachefs-tools` automatically derives per-watermark open-zone caps (`zoned_open_zones_limit`) and hashed foreground write-point count (`zoned_max_writepoints = max(normal / 2, 1)`) from the block device's `max_open_zones` / `max_active_zones`:
+
+| `max_open_zones` (`== max_active_zones`) | Fixed `staging.bin` (`256 MiB/zone`) | `hashed_wps` | `normal` | `copygc` | `btree` / `btree_copygc` | `reclaim` | `interior_updates` | Profile |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `8` | `2.0 GiB` | `3` | `6` | `6` | `7` | `7` | `8` | Hard deadlock-free floor (frequent early `ZONE_FINISH` / more Drive objects) |
+| `14` | `3.5 GiB` | `5` | `10` | `11` | `12` | `13` | `14` | Practical minimum (enterprise ZNS SSD parity) |
+| `16` | `4.0 GiB` | `5` | `11` | `12` | `14` | `14` | `16` | Compact SSD tier |
+| `24` | `6.0 GiB` | `8` | `16` | `18` | `20` | `21` | `24` | Compact SSD tier (higher concurrency) |
+| **`32` (default)** | **`8.0 GiB`** | **`11`** | **`22`** | **`24`** | **`27`** | **`28`** | **`32`** | **Default & balanced recommendation** |
+| `64` | `16.0 GiB` | `21` | `43` | `48` | `54` | `56` | `64` | High-concurrency large NVMe tier |
+
+> **Upgrading from older per-zone `staging/zone-*.raw` layouts**: On startup, `ublk-gdrive-zoned` automatically upgrades `state.db` (`ALTER TABLE zones ADD COLUMN staging_slot INTEGER`), preallocates `staging.bin`, copies any leftover dirty `staging/zone-*.raw` files into `staging.bin`, fsyncs, updates SQLite atomically, and deletes the legacy files. When shrinking `max_active_zones` (e.g. `128 -> 32`), unmount/drain first so all occupied slot indices are `< new max_active_zones`.
+
+---
+
 ## Quick Start
 
 ### 1. Initialize the Zoned Device State & Master Key
@@ -142,19 +182,19 @@ sudo ublk-gdrive-zoned init \
   --zone-size-mib 256 \
   --nr-zones 114688 \
   --conv-zones 2 \
-  --max-open-zones 16 \
+  --max-open-zones 32 \
   --max-active-zones 32 \
   --rclone-conf /root/.config/rclone/rclone.conf \
   --rclone-remote gdrive \
   --remote-folder bcachefs-zoned-store \
   --daily-upload-limit-gib 700 \
-  --max-staging-gib 7.25 \
   --read-cache-gib 0.0 \
   --prefetch-ram-mib 128 \
   --read-rate-limit-rps 20.0 \
   --read-rate-burst 12.0
 ```
 
+> This preallocates `<data_dir>/staging.bin` at `32 × 256 MiB = 8.0 GiB` immediately via `fallocate`.
 > **CRITICAL**: Back up `/etc/ublk-gdrive-zoned/master.key` offline immediately. Without this key, encrypted zone objects on Google Drive cannot be decrypted.
 
 ### 2. Attach Local SSD Tier & Start the ublk Daemon
@@ -224,7 +264,7 @@ Empty SWR zones take **0 bytes** on Google Drive (`REQ_OP_ZONE_RESET` permanentl
 - `ublk-gdrive-zoned migrate-pack` — Encrypt & stream-upload local `conv` zones, dirty SWR zones, and `state.db` to Google Drive `meta/`.
 - `ublk-gdrive-zoned migrate-restore` — Restore migration bundle on a new host and permanently delete the remote bundle once verified.
 - `ublk-gdrive-zoned resize --nr-zones <N>` — Shrink or grow virtual zone count (refuses non-empty tail zones unless `--force-delete-tail`).
-- `ublk-gdrive-zoned status` — Print zone counts, `cloud_committed_bytes`, 24h upload quota, BBR metrics, and read rate-limiter telemetry JSON.
+- `ublk-gdrive-zoned status` — Print zone counts, `max_open_zones`/`max_active_zones`, `staging_bytes` vs fixed `staging_capacity_bytes` / slot utilization, `cloud_committed_bytes`, 24h upload quota, BBR metrics, and read rate-limiter telemetry JSON.
 - `ublk-gdrive-zoned drain` — Wait until all pending uploads and deletes complete.
 
 ---

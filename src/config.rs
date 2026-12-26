@@ -38,11 +38,12 @@ pub enum Command {
         #[arg(long, default_value_t = 8)]
         conv_zones: u32,
 
-        /// Max simultaneously open SWR zones
-        #[arg(long, default_value_t = 16)]
+        /// Max simultaneously open SWR zones (default 32; see README for bcachefs watermark scaling)
+        #[arg(long, default_value_t = 32)]
         max_open_zones: u32,
 
-        /// Max simultaneously active (open + closed) SWR zones
+        /// Max simultaneously active (open + closed) SWR zones; determines fixed staging.bin size
+        /// (`max_active_zones * zone_size_mib`, default 32 * 256 MiB = 8.0 GiB)
         #[arg(long, default_value_t = 32)]
         max_active_zones: u32,
 
@@ -69,10 +70,6 @@ pub enum Command {
         /// Minimum milliseconds between new Google Drive file creations
         #[arg(long, default_value_t = 400)]
         min_create_interval_ms: u64,
-
-        /// Max local SSD staging capacity in GiB before applying backpressure to new SWR zones
-        #[arg(long, default_value_t = 12.0)]
-        max_staging_gib: f64,
 
         /// Max local SSD read cache capacity in GiB
         #[arg(long, default_value_t = 4.0)]
@@ -241,7 +238,6 @@ pub struct DaemonConfig {
     pub daily_upload_limit_gib: f64,
     pub max_upload_mibs: f64,
     pub min_create_interval_ms: u64,
-    pub max_staging_gib: f64,
     pub read_cache_gib: f64,
     pub read_chunk_kib: u64,
     #[serde(default = "default_prefetch_ram_mib")]
@@ -327,8 +323,13 @@ impl DaemonConfig {
     }
 
     #[inline]
-    pub fn max_staging_bytes(&self) -> u64 {
-        (self.max_staging_gib * 1024.0 * 1024.0 * 1024.0) as u64
+    pub fn staging_slot_count(&self) -> u32 {
+        self.max_active_zones
+    }
+
+    #[inline]
+    pub fn staging_capacity_bytes(&self) -> u64 {
+        (self.staging_slot_count() as u64) * self.zone_size_bytes()
     }
 
     #[inline]
@@ -339,5 +340,92 @@ impl DaemonConfig {
     #[inline]
     pub fn read_chunk_bytes(&self) -> usize {
         (self.read_chunk_kib * 1024) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn cli_init_defaults_and_max_staging_removed() {
+        let cli = Cli::try_parse_from(["ublk-gdrive-zoned", "init"]).unwrap();
+        match cli.command {
+            Command::Init {
+                max_open_zones,
+                max_active_zones,
+                zone_size_mib,
+                ..
+            } => {
+                assert_eq!(max_open_zones, 32);
+                assert_eq!(max_active_zones, 32);
+                assert_eq!(zone_size_mib, 256);
+            }
+            other => panic!("expected Init command, got {other:?}"),
+        }
+
+        // Verify `--max-staging-gib` is completely removed from CLI
+        assert!(Cli::try_parse_from([
+            "ublk-gdrive-zoned",
+            "init",
+            "--max-staging-gib",
+            "8.0",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn legacy_config_json_with_max_staging_gib_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "zone_size_mib": 256,
+            "nr_zones": 114688,
+            "conv_zones": 2,
+            "max_open_zones": 32,
+            "max_active_zones": 32,
+            "key_file": "/etc/ublk-gdrive-zoned/master.key",
+            "rclone_conf": "/root/.config/rclone/rclone.conf",
+            "rclone_remote": "gdrive",
+            "remote_folder": "bcachefs-zoned-store",
+            "daily_upload_limit_gib": 700.0,
+            "max_upload_mibs": 0.0,
+            "min_create_interval_ms": 400,
+            "max_staging_gib": 14.5,
+            "read_cache_gib": 0.0,
+            "read_chunk_kib": 1024,
+            "prefetch_ram_mib": 128,
+            "read_rate_limit_rps": 20.0,
+            "read_rate_burst": 12.0
+        }"#;
+        let cfg: DaemonConfig = serde_json::from_str(legacy_json).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.staging_slot_count(), 32);
+        assert_eq!(cfg.staging_capacity_bytes(), 32 * 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn validate_enforces_active_ge_open() {
+        let mut cfg: DaemonConfig = serde_json::from_str(
+            r#"{
+                "zone_size_mib": 256,
+                "nr_zones": 100,
+                "conv_zones": 2,
+                "max_open_zones": 32,
+                "max_active_zones": 16,
+                "key_file": "/tmp/k",
+                "rclone_conf": "/tmp/r",
+                "rclone_remote": "gdrive",
+                "remote_folder": "f",
+                "daily_upload_limit_gib": 700.0,
+                "max_upload_mibs": 0.0,
+                "min_create_interval_ms": 400,
+                "read_cache_gib": 0.0,
+                "read_chunk_kib": 1024
+            }"#,
+        )
+        .unwrap();
+        assert!(cfg.validate().is_err());
+        cfg.max_active_zones = 32;
+        assert!(cfg.validate().is_ok());
     }
 }

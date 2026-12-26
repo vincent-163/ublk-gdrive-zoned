@@ -2,20 +2,21 @@ use crate::config::{DaemonConfig, LOGICAL_BLOCK_SIZE, SECTOR_SIZE};
 use crate::crypto::{
     plain_range_to_cipher_range, MasterKey, CRYPTO_CHUNK_CIPHER, CRYPTO_CHUNK_PLAIN,
 };
-use crate::gdrive::GDriveClient;
+use crate::gdrive::{GDriveClient, UploadZoneOutcome};
 use crate::prefetch::{bdp_recommended_dev_readahead_mib, BbrPrefetcher};
 use crate::state::{
     StateStore, StatusSnapshot, StorageState, ZoneRecord, ZONE_COND_CLOSED, ZONE_COND_EMPTY,
     ZONE_COND_EXP_OPEN, ZONE_COND_FULL, ZONE_COND_IMP_OPEN,
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
@@ -142,6 +143,324 @@ impl ReadCache {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SlotState {
+    Free,
+    Active { zone_id: u32, uploading: bool },
+    /// Zone was `ZONE_RESET` while `uploader_loop` was actively reading this slot.
+    /// Slot stays reserved until the uploader observes `DrainingReset` and releases it.
+    DrainingReset,
+}
+
+/// Preallocate a byte range `[offset, offset + len)` via Linux `fallocate(2)` (mode 0),
+/// falling back to `set_len` only when the underlying filesystem does not support `fallocate`.
+fn preallocate_range(file: &File, offset: u64, len: u64) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let fd = file.as_raw_fd();
+    let rc = unsafe { libc::fallocate(fd, 0, offset as libc::off_t, len as libc::off_t) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    let raw = err.raw_os_error().unwrap_or(0);
+    if raw == libc::EOPNOTSUPP || raw == libc::ENOSYS || raw == libc::EINVAL {
+        file.set_len(offset.saturating_add(len))?;
+        return Ok(());
+    }
+    Err(err).with_context(|| {
+        format!(
+            "fallocate(offset={}, len={}) failed on staging file",
+            offset, len
+        )
+    })
+}
+
+/// Open/create the fixed-size single staging pool file `<data_dir>/staging.bin` and ensure
+/// its size matches `capacity_bytes = new_slots * zone_size_bytes`.
+///
+/// - When creating or growing, preallocates all physical blocks via `fallocate` so runtime
+///   SWR writes never fragment or hit host ENOSPC.
+/// - When shrinking (e.g. reducing `max_active_zones` from 64 to 32 after drain), verifies
+///   that every currently occupied slot index is `< new_slots`; otherwise returns an error
+///   instructing the operator to drain/finish active zones first.
+pub fn ensure_staging_file(
+    path: &Path,
+    capacity_bytes: u64,
+    max_occupied_slot: Option<u32>,
+    new_slots: u32,
+) -> Result<()> {
+    if let Some(max_slot) = max_occupied_slot {
+        if max_slot >= new_slots {
+            bail!(
+                "cannot resize staging.bin to {} slots ({:.2} GiB): slot {} is still occupied; \
+                 run `drain` / finish active zones before shrinking max_active_zones",
+                new_slots,
+                capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                max_slot
+            );
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("failed to open staging pool file {}", path.display()))?;
+    let cur_len = f.metadata()?.len();
+    if cur_len < capacity_bytes {
+        preallocate_range(&f, cur_len, capacity_bytes - cur_len)?;
+        f.sync_all()?;
+        info!(
+            "preallocated fixed staging pool {} ({:.2} GiB, {} slots)",
+            path.display(),
+            capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            new_slots
+        );
+    } else if cur_len > capacity_bytes {
+        f.set_len(capacity_bytes)?;
+        f.sync_all()?;
+        info!(
+            "shrunk fixed staging pool {} from {:.2} GiB to {:.2} GiB ({} slots)",
+            path.display(),
+            cur_len as f64 / (1024.0 * 1024.0 * 1024.0),
+            capacity_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            new_slots
+        );
+    }
+    Ok(())
+}
+
+/// Find any legacy per-zone staging file (`staging/zone_<hex>.raw`, or `staging/zone-<id>.bin` /
+/// `staging/zone_<hex>.bin`) for `zone_id`.
+pub(crate) fn find_legacy_staging_file(state: &StateStore, zone_id: u32) -> Option<PathBuf> {
+    let raw = state.staging_zone_path(zone_id);
+    if raw.exists() {
+        return Some(raw);
+    }
+    let staging_dir = state.data_dir().join("staging");
+    let bin_hex = staging_dir.join(format!("zone_{zone_id:06x}.bin"));
+    if bin_hex.exists() {
+        return Some(bin_hex);
+    }
+    let bin_dec = staging_dir.join(format!("zone-{zone_id}.bin"));
+    if bin_dec.exists() {
+        return Some(bin_dec);
+    }
+    None
+}
+
+/// Initialize fixed `staging.bin`, validate/load existing `staging_slot` assignments, and
+/// crash-safely migrate any leftover legacy per-zone `staging/zone-*` files into `staging.bin`.
+fn init_staging_pool_and_migrate(
+    cfg: &DaemonConfig,
+    state: &StateStore,
+    zones: &mut [ZoneRecord],
+) -> Result<Vec<SlotState>> {
+    let slot_count = cfg.staging_slot_count();
+    let zone_bytes = cfg.zone_size_bytes();
+    let zone_sectors = cfg.zone_sectors();
+    let mut slots = vec![SlotState::Free; slot_count as usize];
+    let mut max_occupied_slot: Option<u32> = None;
+    let mut occupied_count: usize = 0;
+
+    // 1. Validate and register already-persisted staging_slot assignments
+    let mut db_cleanup_recs: Vec<ZoneRecord> = Vec::new();
+    for z in zones.iter_mut() {
+        if z.is_conv {
+            continue;
+        }
+        if z.storage == StorageState::CloudCommitted {
+            if z.staging_slot.is_some() {
+                z.staging_slot = None;
+                db_cleanup_recs.push(z.clone());
+            }
+            if let Some(legacy) = find_legacy_staging_file(state, z.zone_id) {
+                let _ = fs::remove_file(legacy);
+            }
+            continue;
+        }
+        if let Some(s) = z.staging_slot {
+            if s >= slot_count {
+                bail!(
+                    "zone {} occupies staging_slot {} >= max_active_zones ({}); \
+                     drain/finish active zones before shrinking max_active_zones",
+                    z.zone_id,
+                    s,
+                    slot_count
+                );
+            }
+            if slots[s as usize] != SlotState::Free {
+                bail!(
+                    "duplicate staging_slot {} detected in state.db (zone {} conflicts with {:?})",
+                    s,
+                    z.zone_id,
+                    slots[s as usize]
+                );
+            }
+            slots[s as usize] = SlotState::Active {
+                zone_id: z.zone_id,
+                uploading: false,
+            };
+            max_occupied_slot = Some(max_occupied_slot.map_or(s, |m| m.max(s)));
+            occupied_count += 1;
+            // Clean up any leftover legacy file from an interrupted prior migration
+            if let Some(legacy) = find_legacy_staging_file(state, z.zone_id) {
+                let _ = fs::remove_file(legacy);
+            }
+        }
+    }
+    if !db_cleanup_recs.is_empty() {
+        state.update_zones_batch(&db_cleanup_recs)?;
+    }
+
+    // 2. Discover legacy staging files that need migration into staging.bin
+    struct LegacyEntry {
+        zone_idx: usize,
+        path: PathBuf,
+        valid_bytes: u64,
+        new_wp: u64,
+        new_cond: u8,
+        new_storage: StorageState,
+    }
+    let mut legacy_entries: Vec<LegacyEntry> = Vec::new();
+    let mut empty_legacy_paths: Vec<PathBuf> = Vec::new();
+
+    for (idx, z) in zones.iter().enumerate() {
+        if z.is_conv || z.storage == StorageState::CloudCommitted || z.staging_slot.is_some() {
+            continue;
+        }
+        let Some(sp) = find_legacy_staging_file(state, z.zone_id) else {
+            continue;
+        };
+        let md = match fs::metadata(&sp) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let flen = (md.len().min(zone_bytes) / LOGICAL_BLOCK_SIZE) * LOGICAL_BLOCK_SIZE;
+        let zone_start = (z.zone_id as u64) * zone_sectors;
+        let mut wp = z.wp_sector;
+        let mut valid_bytes = z.valid_bytes;
+        let mut cond = z.cond;
+        let mut storage = z.storage;
+
+        if cond == ZONE_COND_IMP_OPEN || cond == ZONE_COND_EXP_OPEN {
+            let file_wp = zone_start + (flen / SECTOR_SIZE);
+            if file_wp > wp {
+                wp = file_wp;
+                valid_bytes = flen;
+                if flen == zone_bytes {
+                    cond = ZONE_COND_FULL;
+                    storage = StorageState::StagingPendingUpload;
+                }
+            }
+        }
+        valid_bytes = valid_bytes.max(flen).min(zone_bytes);
+        if cond == ZONE_COND_EMPTY && valid_bytes == 0 {
+            empty_legacy_paths.push(sp);
+            continue;
+        }
+        legacy_entries.push(LegacyEntry {
+            zone_idx: idx,
+            path: sp,
+            valid_bytes,
+            new_wp: wp,
+            new_cond: cond,
+            new_storage: storage,
+        });
+    }
+
+    if occupied_count + legacy_entries.len() > slot_count as usize {
+        bail!(
+            "cannot migrate {} legacy staging files: {} slots already occupied and max_active_zones={} \
+             (total needed={}); drain/finish active zones before reducing max_active_zones",
+            legacy_entries.len(),
+            occupied_count,
+            slot_count,
+            occupied_count + legacy_entries.len()
+        );
+    }
+
+    // 3. Preallocate / validate fixed-size staging.bin
+    let staging_path = state.staging_file_path();
+    ensure_staging_file(
+        &staging_path,
+        cfg.staging_capacity_bytes(),
+        max_occupied_slot,
+        slot_count,
+    )?;
+
+    // 4. Crash-safely migrate legacy staging files: copy -> fdatasync -> SQLite tx -> unlink legacy
+    for p in empty_legacy_paths {
+        let _ = fs::remove_file(p);
+    }
+    if !legacy_entries.is_empty() {
+        info!(
+            "migrating {} legacy per-zone staging file(s) into fixed staging pool {}",
+            legacy_entries.len(),
+            staging_path.display()
+        );
+        let staging_file = OpenOptions::new().write(true).open(&staging_path)?;
+        let mut copy_buf = vec![0u8; 1024 * 1024];
+        let mut migrated_recs: Vec<ZoneRecord> = Vec::with_capacity(legacy_entries.len());
+
+        for entry in &legacy_entries {
+            let slot = slots
+                .iter()
+                .position(|s| *s == SlotState::Free)
+                .ok_or_else(|| anyhow::anyhow!("no free staging slot available during migration"))?
+                as u32;
+            let z = &mut zones[entry.zone_idx];
+            let slot_base = (slot as u64) * zone_bytes;
+
+            // Copy up to entry.valid_bytes from legacy file into staging.bin slot
+            let mut src = File::open(&entry.path).with_context(|| {
+                format!("failed opening legacy staging file {}", entry.path.display())
+            })?;
+            let src_len = src.metadata()?.len().min(entry.valid_bytes);
+            let mut copied = 0u64;
+            while copied < src_len {
+                let to_read = ((src_len - copied) as usize).min(copy_buf.len());
+                src.read_exact(&mut copy_buf[..to_read])?;
+                staging_file.write_all_at(&copy_buf[..to_read], slot_base + copied)?;
+                copied += to_read as u64;
+            }
+
+            z.wp_sector = entry.new_wp;
+            z.valid_bytes = entry.valid_bytes;
+            z.cond = entry.new_cond;
+            z.storage = entry.new_storage;
+            z.staging_slot = Some(slot);
+            slots[slot as usize] = SlotState::Active {
+                zone_id: z.zone_id,
+                uploading: false,
+            };
+            migrated_recs.push(z.clone());
+            info!(
+                "migrated legacy staging file {} -> staging.bin slot {} (zone {}, valid={} KiB, cond=0x{:x})",
+                entry.path.display(),
+                slot,
+                z.zone_id,
+                z.valid_bytes / 1024,
+                z.cond
+            );
+        }
+
+        staging_file.sync_data()?;
+        state.update_zones_batch(&migrated_recs)?;
+        for entry in &legacy_entries {
+            let _ = fs::remove_file(&entry.path);
+        }
+        let _ = fs::remove_dir(state.data_dir().join("staging"));
+    }
+
+    Ok(slots)
+}
+
 pub struct ZonedBackend {
     pub cfg: DaemonConfig,
     pub state: Arc<StateStore>,
@@ -149,12 +468,13 @@ pub struct ZonedBackend {
     pub master_key: Arc<MasterKey>,
     zones: RwLock<Vec<ZoneRecord>>,
     zone_locks: Vec<AsyncMutex<()>>,
+    staging_slots: StdMutex<Vec<SlotState>>,
+    staging_freed_tx: watch::Sender<u64>,
     read_cache: AsyncMutex<ReadCache>,
     prefetcher: Arc<BbrPrefetcher>,
     inflight_reads: AsyncMutex<HashMap<CacheKey, watch::Receiver<bool>>>,
     upload_notify: Arc<Notify>,
     delete_notify: Arc<Notify>,
-    staging_freed_notify: Arc<Notify>,
     quota_throttled: AtomicBool,
     cloud_reads_total: Arc<AtomicU64>,
     cache_hits_total: AtomicU64,
@@ -164,6 +484,39 @@ pub struct ZonedBackend {
     shutdown: AtomicBool,
 }
 
+/// RAII guard ensuring an in-progress slot upload always clears `uploading` or releases
+/// `DrainingReset` even on early return or panic.
+struct UploadingSlotGuard<'a> {
+    backend: &'a ZonedBackend,
+    slot: u32,
+    zone_id: u32,
+    armed: bool,
+}
+
+impl<'a> UploadingSlotGuard<'a> {
+    fn new(backend: &'a ZonedBackend, slot: u32, zone_id: u32) -> Self {
+        Self {
+            backend,
+            slot,
+            zone_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UploadingSlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.backend
+                .finish_slot_upload_retry_or_abort(self.slot, self.zone_id);
+        }
+    }
+}
+
 impl ZonedBackend {
     pub async fn new(
         cfg: DaemonConfig,
@@ -171,9 +524,28 @@ impl ZonedBackend {
         gdrive: Arc<GDriveClient>,
         master_key: Arc<MasterKey>,
     ) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, state, gdrive, master_key, true).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn new_for_test(
+        cfg: DaemonConfig,
+        state: Arc<StateStore>,
+        gdrive: Arc<GDriveClient>,
+        master_key: Arc<MasterKey>,
+    ) -> Result<Arc<Self>> {
+        Self::new_inner(cfg, state, gdrive, master_key, false).await
+    }
+
+    async fn new_inner(
+        cfg: DaemonConfig,
+        state: Arc<StateStore>,
+        gdrive: Arc<GDriveClient>,
+        master_key: Arc<MasterKey>,
+        verify_remote_layout: bool,
+    ) -> Result<Arc<Self>> {
         cfg.validate()?;
         fs::create_dir_all(state.data_dir().join("conv"))?;
-        fs::create_dir_all(state.data_dir().join("staging"))?;
         fs::create_dir_all(state.read_cache_dir())?;
 
         // Ensure all conventional zone backing files exist on local SSD (sparse or pre-sized)
@@ -195,38 +567,8 @@ impl ZonedBackend {
             );
         }
 
-        // Crash recovery for open SWR zones: reconcile wp_sector from O_DIRECT staging
-        // file size so we don't need a synchronous SQLite commit on every 4K/512K append.
-        let zone_sectors = cfg.zone_sectors();
-        let zone_bytes = cfg.zone_size_bytes();
-        for z in &mut zones {
-            if !z.is_conv
-                && (z.cond == ZONE_COND_IMP_OPEN || z.cond == ZONE_COND_EXP_OPEN)
-                && z.storage == StorageState::LocalOnly
-            {
-                let sp = state.staging_zone_path(z.zone_id);
-                if let Ok(md) = fs::metadata(&sp) {
-                    let flen = (md.len().min(zone_bytes) / LOGICAL_BLOCK_SIZE) * LOGICAL_BLOCK_SIZE;
-                    let zone_start = (z.zone_id as u64) * zone_sectors;
-                    let file_wp = zone_start + (flen / SECTOR_SIZE);
-                    if file_wp > z.wp_sector {
-                        z.wp_sector = file_wp;
-                        z.valid_bytes = flen;
-                        if flen == zone_bytes {
-                            z.cond = ZONE_COND_FULL;
-                            z.storage = StorageState::StagingPendingUpload;
-                        }
-                        let _ = state.update_zone(z);
-                        info!(
-                            "reconciled open SWR zone {} from staging file: valid={} KiB cond={}",
-                            z.zone_id,
-                            z.valid_bytes / 1024,
-                            z.cond
-                        );
-                    }
-                }
-            }
-        }
+        // Preallocate/verify fixed staging.bin and crash-safely migrate any legacy staging files
+        let slots = init_staging_pool_and_migrate(&cfg, &state, &mut zones)?;
 
         let mut zone_locks = Vec::with_capacity(cfg.nr_zones as usize);
         for _ in 0..cfg.nr_zones {
@@ -236,10 +578,12 @@ impl ZonedBackend {
         let read_cache = ReadCache::new(state.read_cache_dir(), cfg.read_cache_bytes())?;
 
         // Verify Google Drive connectivity & create folder layout upfront
-        gdrive
-            .ensure_layout()
-            .await
-            .context("failed to initialize Google Drive remote folder layout")?;
+        if verify_remote_layout {
+            gdrive
+                .ensure_layout()
+                .await
+                .context("failed to initialize Google Drive remote folder layout")?;
+        }
 
         let cloud_reads_total = Arc::new(AtomicU64::new(0));
         let prefetcher = BbrPrefetcher::new(
@@ -248,6 +592,7 @@ impl ZonedBackend {
             Arc::clone(&master_key),
             Arc::clone(&cloud_reads_total),
         );
+        let (staging_freed_tx, _staging_freed_rx) = watch::channel(0u64);
 
         let backend = Arc::new(Self {
             cfg,
@@ -256,12 +601,13 @@ impl ZonedBackend {
             master_key,
             zones: RwLock::new(zones),
             zone_locks,
+            staging_slots: StdMutex::new(slots),
+            staging_freed_tx,
             read_cache: AsyncMutex::new(read_cache),
             prefetcher,
             inflight_reads: AsyncMutex::new(HashMap::new()),
             upload_notify: Arc::new(Notify::new()),
             delete_notify: Arc::new(Notify::new()),
-            staging_freed_notify: Arc::new(Notify::new()),
             quota_throttled: AtomicBool::new(false),
             cloud_reads_total,
             cache_hits_total: AtomicU64::new(0),
@@ -272,6 +618,196 @@ impl ZonedBackend {
         });
 
         Ok(backend)
+    }
+
+    fn notify_staging_freed(&self) {
+        self.staging_freed_tx
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    fn try_alloc_staging_slot(&self, zone_id: u32) -> Option<u32> {
+        let mut slots = self.staging_slots.lock().unwrap();
+        for (idx, st) in slots.iter_mut().enumerate() {
+            if *st == SlotState::Free {
+                *st = SlotState::Active {
+                    zone_id,
+                    uploading: false,
+                };
+                return Some(idx as u32);
+            }
+        }
+        None
+    }
+
+    async fn alloc_staging_slot(&self, zone_id: u32) -> std::result::Result<u32, i32> {
+        if let Some(slot) = self.try_alloc_staging_slot(zone_id) {
+            return Ok(slot);
+        }
+        let mut rx = self.staging_freed_tx.subscribe();
+        let mut waited_secs = 0u64;
+        loop {
+            if self.shutdown.load(Ordering::Relaxed) {
+                return Err(libc::EIO);
+            }
+            let seen = *rx.borrow_and_update();
+            if let Some(slot) = self.try_alloc_staging_slot(zone_id) {
+                return Ok(slot);
+            }
+            if waited_secs == 0 || waited_secs % 15 == 0 {
+                warn!(
+                    "all {} fixed staging slots ({:.2} GiB) occupied; applying backpressure while Google Drive uploads drain (waited {}s)",
+                    self.cfg.staging_slot_count(),
+                    self.cfg.staging_capacity_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+                    waited_secs
+                );
+            }
+            self.upload_notify.notify_one();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                rx.wait_for(|&v| v != seen || self.shutdown.load(Ordering::Relaxed)),
+            )
+            .await;
+            waited_secs += 3;
+            if waited_secs >= 240 {
+                // Avoid hitting kernel block timeout if upload quota is completely exhausted
+                return Err(libc::ENOSPC);
+            }
+        }
+    }
+
+    fn release_staging_slot_on_error(&self, slot: u32, zone_id: u32) {
+        let mut freed = false;
+        {
+            let mut slots = self.staging_slots.lock().unwrap();
+            if let Some(st) = slots.get_mut(slot as usize) {
+                if *st
+                    == (SlotState::Active {
+                        zone_id,
+                        uploading: false,
+                    })
+                {
+                    *st = SlotState::Free;
+                    freed = true;
+                }
+            }
+        }
+        if freed {
+            self.notify_staging_freed();
+        }
+    }
+
+    pub(crate) fn begin_slot_upload(&self, slot: u32, zone_id: u32) -> bool {
+        let mut slots = self.staging_slots.lock().unwrap();
+        match slots.get_mut(slot as usize) {
+            Some(SlotState::Active {
+                zone_id: zid,
+                uploading,
+            }) if *zid == zone_id && !*uploading => {
+                *uploading = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_slot_upload_aborted(&self, slot: u32, zone_id: u32) -> bool {
+        if self.shutdown.load(Ordering::Relaxed) {
+            return true;
+        }
+        let slots = self.staging_slots.lock().unwrap();
+        !matches!(
+            slots.get(slot as usize),
+            Some(SlotState::Active {
+                zone_id: zid,
+                uploading: true
+            }) if *zid == zone_id
+        )
+    }
+
+    pub(crate) fn finish_slot_upload_commit(&self, slot: u32, zone_id: u32) {
+        let mut freed = false;
+        {
+            let mut slots = self.staging_slots.lock().unwrap();
+            if let Some(st) = slots.get_mut(slot as usize) {
+                match *st {
+                    SlotState::Active { zone_id: zid, .. } if zid == zone_id => {
+                        *st = SlotState::Free;
+                        freed = true;
+                    }
+                    SlotState::DrainingReset => {
+                        *st = SlotState::Free;
+                        freed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if freed {
+            self.notify_staging_freed();
+        }
+    }
+
+    pub(crate) fn finish_slot_upload_retry_or_abort(&self, slot: u32, zone_id: u32) {
+        let mut freed = false;
+        {
+            let mut slots = self.staging_slots.lock().unwrap();
+            if let Some(st) = slots.get_mut(slot as usize) {
+                match *st {
+                    SlotState::DrainingReset => {
+                        *st = SlotState::Free;
+                        freed = true;
+                    }
+                    SlotState::Active {
+                        zone_id: zid,
+                        uploading: true,
+                    } if zid == zone_id => {
+                        *st = SlotState::Active {
+                            zone_id: zid,
+                            uploading: false,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if freed {
+            self.notify_staging_freed();
+        }
+    }
+
+    fn on_zone_reset_slot(&self, slot: u32, zone_id: u32) {
+        let mut freed = false;
+        {
+            let mut slots = self.staging_slots.lock().unwrap();
+            if let Some(st) = slots.get_mut(slot as usize) {
+                match *st {
+                    SlotState::Active {
+                        zone_id: zid,
+                        uploading: true,
+                    } if zid == zone_id => {
+                        // Uploader is reading this slot: hold slot in DrainingReset until
+                        // uploader observes abort/completion and frees it.
+                        *st = SlotState::DrainingReset;
+                    }
+                    SlotState::Active {
+                        zone_id: zid,
+                        uploading: false,
+                    } if zid == zone_id => {
+                        *st = SlotState::Free;
+                        freed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if freed {
+            self.notify_staging_freed();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_state(&self, slot: u32) -> SlotState {
+        self.staging_slots.lock().unwrap()[slot as usize]
     }
 
     pub fn spawn_background_workers(self: &Arc<Self>, status_file: PathBuf, dev_id: u32) {
@@ -293,7 +829,7 @@ impl ZonedBackend {
         self.shutdown.store(true, Ordering::SeqCst);
         self.upload_notify.notify_waiters();
         self.delete_notify.notify_waiters();
-        self.staging_freed_notify.notify_waiters();
+        self.notify_staging_freed();
     }
 
     pub async fn report_zones(&self, start_sector: u64, max_zones: u32) -> Vec<ZoneRecord> {
@@ -392,41 +928,63 @@ impl ZonedBackend {
         }
         let valid_slice = &mut dst[..valid_take];
 
-        // 3. Local staging file present (Open / Closed / PendingUpload)
+        // 3. Local staging slot present (Open / Closed / PendingUpload)
+        // Acquire per-zone lock so the slot cannot be freed & reused by another zone
+        // while we read from staging.bin, and strictly clamp reads to `valid_bytes`.
         if rec.storage != StorageState::CloudCommitted {
-            let staging_path = self.state.staging_zone_path(zone_id);
-            if staging_path.exists() {
-                let len = valid_slice.len();
-                let res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let f = File::open(&staging_path)?;
-                    let flen = f.metadata()?.len();
-                    let mut b = vec![0u8; len];
-                    if offset < flen {
-                        let readable = ((flen - offset) as usize).min(len);
-                        f.read_exact_at(&mut b[..readable], offset)?;
+            let cloud_rec = {
+                let _zlock = self.zone_locks[zone_id as usize].lock().await;
+                let cur = {
+                    let zones = self.zones.read().await;
+                    zones[zone_id as usize].clone()
+                };
+                if cur.storage == StorageState::CloudCommitted {
+                    Some(cur)
+                } else {
+                    let cur_valid = if cur.cond == ZONE_COND_FULL {
+                        cur.valid_bytes
+                    } else {
+                        StateStore::valid_bytes_from_wp(&self.cfg, zone_id, cur.wp_sector)
+                    };
+                    if cur_valid == 0 || offset >= cur_valid {
+                        dst.fill(0);
+                        return Ok(());
                     }
-                    Ok(b)
-                })
-                .await
-                .map_err(|_| libc::EIO)?;
-                if let Ok(b) = res {
-                    valid_slice.copy_from_slice(&b);
+                    let take = ((cur_valid - offset) as usize).min(dst.len());
+                    if take < dst.len() {
+                        dst[take..].fill(0);
+                    }
+                    let Some(slot) = cur.staging_slot else {
+                        error!(
+                            "staging slot missing for non-committed zone {} (storage={:?}, valid={})",
+                            zone_id, cur.storage, cur_valid
+                        );
+                        return Err(libc::EIO);
+                    };
+                    let staging_path = self.state.staging_file_path();
+                    let file_off = (slot as u64) * self.cfg.zone_size_bytes() + offset;
+                    let b = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let f = File::open(&staging_path)?;
+                        let mut buf = vec![0u8; take];
+                        f.read_exact_at(&mut buf, file_off)?;
+                        Ok(buf)
+                    })
+                    .await
+                    .map_err(|_| libc::EIO)?
+                    .map_err(|e| {
+                        error!(
+                            "staging.bin read error zone {} slot {} off {}: {e:#}",
+                            zone_id, slot, offset
+                        );
+                        libc::EIO
+                    })?;
+                    dst[..take].copy_from_slice(&b);
                     return Ok(());
                 }
-            }
-            // Re-check record in case uploader just finished committing & unlinked staging
-            let rec2 = {
-                let zones = self.zones.read().await;
-                zones[zone_id as usize].clone()
             };
-            if rec2.storage != StorageState::CloudCommitted {
-                error!(
-                    "staging file missing for non-committed zone {} (storage={:?})",
-                    zone_id, rec2.storage
-                );
-                return Err(libc::EIO);
+            if let Some(rec2) = cloud_rec {
+                return self.read_cloud_committed(&rec2, offset, valid_slice).await;
             }
-            return self.read_cloud_committed(&rec2, offset, valid_slice).await;
         }
 
         // 4. Cloud-committed SWR zone -> chunked Range GET + LRU read cache + AEAD decrypt
@@ -755,12 +1313,7 @@ impl ZonedBackend {
         let zone_end = zone_start + zone_sectors;
         let nr_sectors = (data.len() as u64) / SECTOR_SIZE;
 
-        // If transitioning from Empty, enforce staging capacity backpressure so local disk cannot fill up
-        if rec.cond == ZONE_COND_EMPTY {
-            self.wait_for_staging_budget().await?;
-        }
-
-        // Enforce open/active zone limits (check before opening)
+        // 1. Enforce open/active zone limits first before allocating any staging slot
         if rec.cond == ZONE_COND_EMPTY || rec.cond == ZONE_COND_CLOSED {
             let (open_cnt, active_cnt) = {
                 let zones = self.zones.read().await;
@@ -786,24 +1339,46 @@ impl ZonedBackend {
             }
         }
 
-        let staging_path = self.state.staging_zone_path(zone_id);
+        // 2. Allocate a fixed slot in staging.bin if this zone does not hold one yet
+        let (slot, newly_allocated_slot) = match rec.staging_slot {
+            Some(s) => (s, false),
+            None => {
+                let s = self.alloc_staging_slot(zone_id).await?;
+                rec.staging_slot = Some(s);
+                (s, true)
+            }
+        };
+
+        let staging_path = self.state.staging_file_path();
         let in_zone_off = (rec.wp_sector - zone_start) * SECTOR_SIZE;
+        let file_off = (slot as u64) * self.cfg.zone_size_bytes() + in_zone_off;
         let new_wp = rec.wp_sector + nr_sectors;
         let becomes_full = new_wp == zone_end;
         let was_empty_or_closed = rec.cond == ZONE_COND_EMPTY || rec.cond == ZONE_COND_CLOSED;
         let bytes = data.to_vec();
 
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            // Use O_DIRECT to bypass host ext4 page cache and eliminate
-            // balance_dirty_pages() deadlock when bcachefs writes back heavily.
-            write_at_odirect(&staging_path, in_zone_off, &bytes, fua || becomes_full, true)
+        let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            // Use O_DIRECT into the preallocated staging.bin slot to bypass host page
+            // cache and eliminate balance_dirty_pages() deadlock under heavy writeback.
+            write_at_odirect(&staging_path, file_off, &bytes, fua || becomes_full, false)
         })
-        .await
-        .map_err(|_| libc::EIO)?
-        .map_err(|e| {
-            error!("staging write error zone {zone_id}: {e:#}");
-            libc::EIO
-        })?;
+        .await;
+
+        let write_ok = match write_res {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                error!("staging.bin write error zone {zone_id} slot {slot}: {e:#}");
+                false
+            }
+            Err(_) => false,
+        };
+        if !write_ok {
+            if newly_allocated_slot {
+                self.release_staging_slot_on_error(slot, zone_id);
+                rec.staging_slot = None;
+            }
+            return Err(libc::EIO);
+        }
 
         rec.wp_sector = new_wp;
         rec.valid_bytes = (new_wp - zone_start) * SECTOR_SIZE;
@@ -814,13 +1389,19 @@ impl ZonedBackend {
             rec.cond = ZONE_COND_IMP_OPEN;
         }
 
-        // Persist SQLite on zone lifecycle transitions (Empty/Closed->Open, Full);
-        // intermediate appends are crash-recovered from the O_DIRECT staging file length.
-        if was_empty_or_closed || becomes_full {
-            self.state.update_zone(rec).map_err(|e| {
+        // Persist SQLite on lifecycle transitions (Empty/Closed->Open, slot allocation,
+        // Full) and on every FUA write; buffered intermediate appends are persisted on
+        // `handle_flush()` (and graceful shutdown) since a single preallocated file cannot
+        // infer `wp_sector` from file length.
+        if was_empty_or_closed || newly_allocated_slot || becomes_full || fua {
+            if let Err(e) = self.state.update_zone(rec) {
                 error!("SQLite update failed zone {zone_id}: {e:#}");
-                libc::EIO
-            })?;
+                if newly_allocated_slot {
+                    self.release_staging_slot_on_error(slot, zone_id);
+                    rec.staging_slot = None;
+                }
+                return Err(libc::EIO);
+            }
         }
         {
             let mut zones = self.zones.write().await;
@@ -828,8 +1409,9 @@ impl ZonedBackend {
         }
         if becomes_full {
             info!(
-                "SWR zone {} reached FULL ({} MiB), queued for encrypted Google Drive upload",
+                "SWR zone {} (slot {}) reached FULL ({} MiB), queued for encrypted Google Drive upload",
                 zone_id,
+                slot,
                 rec.valid_bytes / (1024 * 1024)
             );
             self.upload_notify.notify_one();
@@ -839,22 +1421,49 @@ impl ZonedBackend {
 
     pub async fn handle_flush(&self) -> std::result::Result<(), i32> {
         let conv_dir = self.state.data_dir().join("conv");
-        let staging_dir = self.state.data_dir().join("staging");
+        let staging_path = self.state.staging_file_path();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            for dir in [&conv_dir, &staging_dir] {
-                if let Ok(rd) = fs::read_dir(dir) {
-                    for entry in rd.flatten() {
-                        if let Ok(f) = OpenOptions::new().write(true).open(entry.path()) {
-                            let _ = f.sync_data();
-                        }
+            if let Ok(rd) = fs::read_dir(&conv_dir) {
+                for entry in rd.flatten() {
+                    if let Ok(f) = OpenOptions::new().write(true).open(entry.path()) {
+                        f.sync_data()?;
                     }
                 }
+            }
+            if staging_path.exists() {
+                let f = OpenOptions::new().write(true).open(&staging_path)?;
+                f.sync_data()?;
             }
             Ok(())
         })
         .await
         .map_err(|_| libc::EIO)?
-        .map_err(|_| libc::EIO)?;
+        .map_err(|e| {
+            error!("handle_flush sync_data error: {e:#}");
+            libc::EIO
+        })?;
+
+        // Persist wp_sector / valid_bytes of all active open/closed SWR zones in one
+        // atomic SQLite transaction (monotonic conditional update prevents clobbering
+        // concurrent ZONE_RESET / FULL / CloudCommitted transitions).
+        let active_zones: Vec<ZoneRecord> = {
+            let zones = self.zones.read().await;
+            zones
+                .iter()
+                .filter(|z| {
+                    !z.is_conv
+                        && z.storage == StorageState::LocalOnly
+                        && z.staging_slot.is_some()
+                })
+                .cloned()
+                .collect()
+        };
+        self.state
+            .flush_active_zones_batch(&active_zones)
+            .map_err(|e| {
+                error!("handle_flush SQLite batch update failed: {e:#}");
+                libc::EIO
+            })?;
         Ok(())
     }
 
@@ -893,6 +1502,9 @@ impl ZonedBackend {
         if rec.cond == ZONE_COND_IMP_OPEN || rec.cond == ZONE_COND_EXP_OPEN {
             let zone_start = (zone_id as u64) * self.cfg.zone_sectors();
             rec.cond = if rec.wp_sector == zone_start {
+                if let Some(slot) = rec.staging_slot.take() {
+                    self.on_zone_reset_slot(slot, zone_id);
+                }
                 ZONE_COND_EMPTY
             } else {
                 ZONE_COND_CLOSED
@@ -927,7 +1539,7 @@ impl ZonedBackend {
         rec.valid_bytes = valid_bytes;
 
         if valid_bytes > 0 {
-            let staging_path = self.state.staging_zone_path(zone_id);
+            let staging_path = self.state.staging_file_path();
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(f) = OpenOptions::new().write(true).open(&staging_path) {
                     let _ = f.sync_data();
@@ -937,6 +1549,9 @@ impl ZonedBackend {
             rec.storage = StorageState::StagingPendingUpload;
         } else {
             // Empty zone finished directly: no bytes to upload to GDrive!
+            if let Some(slot) = rec.staging_slot.take() {
+                self.on_zone_reset_slot(slot, zone_id);
+            }
             rec.storage = StorageState::LocalOnly;
         }
 
@@ -965,6 +1580,11 @@ impl ZonedBackend {
         let zone_start = (zone_id as u64) * zone_sectors;
         let _zlock = self.zone_locks[zone_id as usize].lock().await;
 
+        let old_slot = {
+            let zones = self.zones.read().await;
+            zones[zone_id as usize].staging_slot
+        };
+
         let (new_gen, old_file) = self
             .state
             .reset_zone_and_enqueue_delete(zone_id, zone_start)
@@ -973,10 +1593,11 @@ impl ZonedBackend {
                 libc::EIO
             })?;
 
-        // Remove local staging file if any
-        let staging_path = self.state.staging_zone_path(zone_id);
-        let _ = fs::remove_file(&staging_path);
-        self.staging_freed_notify.notify_waiters();
+        // Transition staging slot: Free immediately if idle, or DrainingReset if uploader
+        // is currently reading it so uploader can abort cleanly without slot reuse races.
+        if let Some(slot) = old_slot {
+            self.on_zone_reset_slot(slot, zone_id);
+        }
 
         // Evict cached read chunks & BBR prefetch buffers for this zone
         {
@@ -997,6 +1618,7 @@ impl ZonedBackend {
             z.encrypted_size = 0;
             z.gdrive_file_id = None;
             z.gdrive_md5 = None;
+            z.staging_slot = None;
         }
 
         if let Some(fid) = old_file {
@@ -1019,45 +1641,20 @@ impl ZonedBackend {
         Ok(())
     }
 
-    fn current_staging_bytes(&self) -> u64 {
-        let mut total = 0u64;
-        if let Ok(rd) = fs::read_dir(self.state.data_dir().join("staging")) {
-            for e in rd.flatten() {
-                if let Ok(md) = e.metadata() {
-                    total += md.len();
-                }
-            }
-        }
-        total
-    }
-
-    async fn wait_for_staging_budget(&self) -> std::result::Result<(), i32> {
-        let limit = self.cfg.max_staging_bytes();
-        let mut waited_secs = 0u64;
-        while self.current_staging_bytes() >= limit {
-            if self.shutdown.load(Ordering::Relaxed) {
-                return Err(libc::EIO);
-            }
-            if waited_secs == 0 || waited_secs % 15 == 0 {
-                warn!(
-                    "local staging budget ({:.2} GiB) full; applying backpressure while Google Drive uploads drain (waited {}s)",
-                    self.cfg.max_staging_gib,
-                    waited_secs
-                );
-            }
-            self.upload_notify.notify_one();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                self.staging_freed_notify.notified(),
-            )
-            .await;
-            waited_secs += 3;
-            if waited_secs >= 240 {
-                // Avoid hitting kernel block timeout if quota is completely exhausted
-                return Err(libc::ENOSPC);
-            }
-        }
-        Ok(())
+    async fn current_staging_stats(&self) -> (u64, u32) {
+        let staging_bytes: u64 = {
+            let zones = self.zones.read().await;
+            zones
+                .iter()
+                .filter(|z| !z.is_conv && z.staging_slot.is_some())
+                .map(|z| z.valid_bytes)
+                .sum()
+        };
+        let slots_used: u32 = {
+            let slots = self.staging_slots.lock().unwrap();
+            slots.iter().filter(|s| **s != SlotState::Free).count() as u32
+        };
+        (staging_bytes, slots_used)
     }
 
     async fn uploader_loop(self: Arc<Self>) {
@@ -1087,20 +1684,16 @@ impl ZonedBackend {
 
             let limit_bytes = self.cfg.daily_upload_limit_bytes();
             let mut uploaded_any = false;
+            let staging_path = self.state.staging_file_path();
+            let zone_bytes = self.cfg.zone_size_bytes();
 
             for rec in pending {
                 if self.shutdown.load(Ordering::Relaxed) {
                     break;
                 }
-                let staging_path = self.state.staging_zone_path(rec.zone_id);
-                if !staging_path.exists() {
-                    warn!(
-                        "pending upload zone {} gen {} staging file missing (likely reset concurrently)",
-                        rec.zone_id, rec.generation
-                    );
-                    continue;
-                }
 
+                // Check 24h rolling quota BEFORE marking slot `uploading = true` so a concurrent
+                // ZONE_RESET during quota sleep frees the slot immediately instead of DrainingReset.
                 let est_enc_bytes = crate::crypto::encrypted_size_for_plain(rec.valid_bytes);
                 match self.state.quota_wait_duration(est_enc_bytes, limit_bytes) {
                     Ok(Some(wait_dur)) => {
@@ -1124,10 +1717,43 @@ impl ZonedBackend {
                     }
                 }
 
+                // Atomically verify zone state and mark staging slot `uploading = true` under zone_lock
+                let slot = {
+                    let _zlock = self.zone_locks[rec.zone_id as usize].lock().await;
+                    let cur = {
+                        let zones = self.zones.read().await;
+                        zones[rec.zone_id as usize].clone()
+                    };
+                    if cur.generation != rec.generation
+                        || cur.storage != StorageState::StagingPendingUpload
+                    {
+                        continue;
+                    }
+                    let Some(slot) = cur.staging_slot else {
+                        warn!(
+                            "pending upload zone {} gen {} missing staging_slot (likely reset concurrently)",
+                            rec.zone_id, rec.generation
+                        );
+                        continue;
+                    };
+                    if !self.begin_slot_upload(slot, rec.zone_id) {
+                        warn!(
+                            "staging slot {} for zone {} gen {} not active/idle; skipping",
+                            slot, rec.zone_id, rec.generation
+                        );
+                        continue;
+                    }
+                    slot
+                };
+
+                let mut slot_guard = UploadingSlotGuard::new(self.as_ref(), slot, rec.zone_id);
+                let base_offset = (slot as u64) * zone_bytes;
+
                 match self
                     .gdrive
                     .upload_encrypted_zone(
                         &staging_path,
+                        base_offset,
                         rec.zone_id,
                         rec.generation,
                         false,
@@ -1135,10 +1761,19 @@ impl ZonedBackend {
                         &self.master_key,
                         self.cfg.max_upload_mibs,
                         None,
+                        || self.is_slot_upload_aborted(slot, rec.zone_id),
                     )
                     .await
                 {
-                    Ok(obj) => {
+                    Ok(UploadZoneOutcome::Aborted) => {
+                        info!(
+                            "aborted in-flight upload for zone {} gen {} slot {} (reset or shutdown)",
+                            rec.zone_id, rec.generation, slot
+                        );
+                        slot_guard.disarm();
+                        self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
+                    }
+                    Ok(UploadZoneOutcome::Uploaded(obj)) => {
                         let _ = self.state.record_upload_bytes(obj.encrypted_size);
                         // Commit under zone lock so we never race with ZONE_RESET
                         let _zlock = self.zone_locks[rec.zone_id as usize].lock().await;
@@ -1158,19 +1793,23 @@ impl ZonedBackend {
                                         z.gdrive_file_id = Some(obj.file_id.clone());
                                         z.gdrive_md5 = Some(obj.md5_hex.clone());
                                         z.encrypted_size = obj.encrypted_size;
+                                        z.staging_slot = None;
                                     }
                                 }
-                                let _ = fs::remove_file(&staging_path);
+                                slot_guard.disarm();
+                                self.finish_slot_upload_commit(slot, rec.zone_id);
                                 self.uploads_completed_total.fetch_add(1, Ordering::Relaxed);
-                                self.staging_freed_notify.notify_waiters();
                                 uploaded_any = true;
                             }
                             Ok(false) => {
                                 // Zone was reset while upload was in flight -> delete stale cloud file
+                                // and release the DrainingReset slot.
                                 warn!(
                                     "zone {} gen {} was reset during upload; deleting stale file_id={}",
                                     rec.zone_id, rec.generation, obj.file_id
                                 );
+                                slot_guard.disarm();
+                                self.finish_slot_upload_commit(slot, rec.zone_id);
                                 let _ = self.state.enqueue_delete(
                                     &obj.file_id,
                                     rec.zone_id,
@@ -1180,14 +1819,18 @@ impl ZonedBackend {
                             }
                             Err(e) => {
                                 error!("failed to commit zone {} in state.db: {e:#}", rec.zone_id);
+                                slot_guard.disarm();
+                                self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
                             }
                         }
                     }
                     Err(e) => {
                         error!(
-                            "failed to upload zone {} gen {}: {e:#}; will retry",
-                            rec.zone_id, rec.generation
+                            "failed to upload zone {} gen {} slot {}: {e:#}; will retry",
+                            rec.zone_id, rec.generation, slot
                         );
+                        slot_guard.disarm();
+                        self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
                         tokio::time::sleep(Duration::from_secs(10)).await;
                         break;
                     }
@@ -1367,11 +2010,13 @@ impl ZonedBackend {
             let cache = self.read_cache.lock().await;
             cache.cur_bytes
         };
+        let (staging_bytes, staging_slots_used) = self.current_staging_stats().await;
         let (rt_prop_ms, btl_bw_mibs, win_kib, pf_hits, pf_ram, _has_samples) =
             self.prefetcher.telemetry().await;
         let mut snap = self.state.summary(
             &self.cfg,
-            self.current_staging_bytes(),
+            Some(staging_bytes),
+            Some(staging_slots_used),
             cache_bytes,
             self.quota_throttled.load(Ordering::Relaxed),
             self.cloud_reads_total.load(Ordering::Relaxed),
@@ -1588,7 +2233,74 @@ fn parse_size_to_mib(s: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_size_to_mib;
+    use super::*;
+
+    fn test_env(tag: &str, max_open: u32, max_active: u32) -> (PathBuf, DaemonConfig, Arc<MasterKey>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ugz_be_{}_{}_{}",
+            tag,
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kf = dir.join("master.key");
+        MasterKey::create_if_missing(&kf).unwrap();
+        let mk = Arc::new(MasterKey::load(&kf).unwrap());
+        let rc = dir.join("rclone.conf");
+        fs::write(
+            &rc,
+            "[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"access_token\":\"tok\",\"token_type\":\"Bearer\",\"refresh_token\":\"rtok\",\"expiry\":\"2099-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let cfg = DaemonConfig {
+            zone_size_mib: 1,
+            nr_zones: 10,
+            conv_zones: 2,
+            max_open_zones: max_open,
+            max_active_zones: max_active,
+            key_file: kf,
+            rclone_conf: rc,
+            rclone_remote: "gdrive".into(),
+            remote_folder: "unit-test".into(),
+            daily_upload_limit_gib: 10.0,
+            max_upload_mibs: 0.0,
+            min_create_interval_ms: 10,
+            read_cache_gib: 0.0,
+            read_chunk_kib: 64,
+            prefetch_ram_mib: 16,
+            read_rate_limit_rps: 0.0,
+            read_rate_burst: 4.0,
+        };
+        (dir, cfg, mk)
+    }
+
+    async fn make_backend(
+        dir: &Path,
+        cfg: &DaemonConfig,
+        mk: Arc<MasterKey>,
+        init_zones: bool,
+    ) -> Arc<ZonedBackend> {
+        let state = Arc::new(StateStore::open(dir).unwrap());
+        if init_zones {
+            state.init_zones(cfg).unwrap();
+        }
+        let gdrive = Arc::new(
+            GDriveClient::from_rclone_conf(
+                &cfg.rclone_conf,
+                &cfg.rclone_remote,
+                &cfg.remote_folder,
+                cfg.min_create_interval_ms,
+                cfg.read_rate_limit_rps,
+                cfg.read_rate_burst,
+                Arc::clone(&state),
+            )
+            .unwrap(),
+        );
+        ZonedBackend::new_for_test(cfg.clone(), state, gdrive, mk)
+            .await
+            .unwrap()
+    }
 
     #[test]
     fn parses_bcachefs_sysfs_sizes() {
@@ -1598,5 +2310,389 @@ mod tests {
         assert_eq!(parse_size_to_mib("16777216"), Some(16));
         assert_eq!(parse_size_to_mib("1.0G"), Some(1024));
         assert_eq!(parse_size_to_mib("4096K"), Some(4));
+    }
+
+    #[test]
+    fn fixed_staging_file_preallocate_and_resize_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "ugz_prealloc_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("staging.bin");
+
+        // Preallocate 4 MiB (4 x 1 MiB)
+        ensure_staging_file(&path, 4 * 1024 * 1024, None, 4).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 4 * 1024 * 1024);
+
+        // Shrinking to 2 slots when slot 2 is occupied must fail without truncating
+        assert!(ensure_staging_file(&path, 2 * 1024 * 1024, Some(2), 2).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), 4 * 1024 * 1024);
+
+        // Shrinking to 2 slots when max occupied slot is 1 succeeds
+        ensure_staging_file(&path, 2 * 1024 * 1024, Some(1), 2).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 2 * 1024 * 1024);
+
+        // Growing back to 3 slots succeeds
+        ensure_staging_file(&path, 3 * 1024 * 1024, Some(1), 3).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 3 * 1024 * 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn staging_slot_alloc_read_block_and_wakeup() {
+        let (dir, cfg, mk) = test_env("slot_pool", 2, 2);
+        let backend = make_backend(&dir, &cfg, mk, true).await;
+        let zone_sectors = cfg.zone_sectors();
+
+        // staging.bin is preallocated to exactly 2 * 1 MiB = 2 MiB
+        assert_eq!(
+            fs::metadata(backend.state.staging_file_path()).unwrap().len(),
+            2 * 1024 * 1024
+        );
+
+        let d2 = vec![0xAAu8; 128 * 1024];
+        let d3 = vec![0xBBu8; 64 * 1024];
+        backend.handle_write(2 * zone_sectors, &d2, false).await.unwrap();
+        backend.handle_write(3 * zone_sectors, &d3, false).await.unwrap();
+
+        // Reading beyond valid_bytes returns zeros (no stale slot leakage)
+        let r2 = backend
+            .handle_read(2 * zone_sectors, ((128 + 64) * 1024 / 512) as u32)
+            .await
+            .unwrap();
+        assert_eq!(&r2[..128 * 1024], &d2[..]);
+        assert!(r2[128 * 1024..].iter().all(|&b| b == 0));
+
+        // Third open zone rejected immediately with ETOOMANYREFS before waiting for slot
+        let d4 = vec![0xCCu8; 64 * 1024];
+        assert_eq!(
+            backend.handle_write(4 * zone_sectors, &d4, false).await,
+            Err(libc::ETOOMANYREFS)
+        );
+
+        // Finish zones 2 and 3 so open_zones == 0, but both staging slots remain occupied pending upload
+        backend.handle_zone_finish(2 * zone_sectors).await.unwrap();
+        backend.handle_zone_finish(3 * zone_sectors).await.unwrap();
+
+        // Spawn write to zone 4: must block waiting for a free staging slot
+        let b_clone = Arc::clone(&backend);
+        let d4_clone = d4.clone();
+        let writer = tokio::spawn(async move {
+            b_clone
+                .handle_write(4 * zone_sectors, &d4_clone, true)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !writer.is_finished(),
+            "writer should block while all staging slots are occupied"
+        );
+
+        // Simulate uploader committing zone 2 and releasing slot 0
+        let z2_slot = backend.state.get_zone(2).unwrap().staging_slot.unwrap();
+        assert!(backend.begin_slot_upload(z2_slot, 2));
+        backend
+            .state
+            .mark_zone_cloud_committed(2, 1, "fid_z2", "md5", 12345)
+            .unwrap();
+        {
+            let mut zones = backend.zones.write().await;
+            zones[2].storage = StorageState::CloudCommitted;
+            zones[2].staging_slot = None;
+        }
+        backend.finish_slot_upload_commit(z2_slot, 2);
+
+        // Writer wakes promptly, reuses slot 0, and reads back cleanly (tail beyond 64 KiB is zeroed,
+        // never exposing old 0xAA bytes written by zone 2 at [64K..128K))
+        tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer did not wake up after slot release")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(backend.state.get_zone(4).unwrap().staging_slot, Some(z2_slot));
+        let r4 = backend
+            .handle_read(4 * zone_sectors, (128 * 1024 / 512) as u32)
+            .await
+            .unwrap();
+        assert_eq!(&r4[..64 * 1024], &d4[..]);
+        assert!(r4[64 * 1024..].iter().all(|&b| b == 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_concurrent_zone_reset_draining_reset_guard() {
+        let (dir, cfg, mk) = test_env("draining_reset", 1, 1);
+        let backend = make_backend(&dir, &cfg, mk, true).await;
+        let zone_sectors = cfg.zone_sectors();
+
+        // Fill partial zone 2 and finish it -> slot 0 occupied, StagingPendingUpload
+        let d2 = vec![0x55u8; 64 * 1024];
+        backend.handle_write(2 * zone_sectors, &d2, false).await.unwrap();
+        backend.handle_zone_finish(2 * zone_sectors).await.unwrap();
+        assert_eq!(backend.state.get_zone(2).unwrap().staging_slot, Some(0));
+
+        // Uploader starts reading slot 0
+        assert!(backend.begin_slot_upload(0, 2));
+        assert_eq!(
+            backend.slot_state(0),
+            SlotState::Active {
+                zone_id: 2,
+                uploading: true
+            }
+        );
+        assert!(!backend.is_slot_upload_aborted(0, 2));
+
+        // Concurrent ZONE_RESET on zone 2 completes immediately without blocking,
+        // marks slot 0 as DrainingReset, and signals uploader to abort.
+        backend.handle_zone_reset(2 * zone_sectors).await.unwrap();
+        assert_eq!(backend.slot_state(0), SlotState::DrainingReset);
+        assert!(backend.is_slot_upload_aborted(0, 2));
+        assert_eq!(backend.state.get_zone(2).unwrap().staging_slot, None);
+        assert_eq!(backend.state.get_zone(2).unwrap().generation, 2);
+
+        // A new write to zone 3 MUST NOT reuse slot 0 while it is DrainingReset
+        let b_clone = Arc::clone(&backend);
+        let d3 = vec![0x77u8; 64 * 1024];
+        let d3_clone = d3.clone();
+        let writer = tokio::spawn(async move {
+            b_clone
+                .handle_write(3 * zone_sectors, &d3_clone, true)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !writer.is_finished(),
+            "writer must wait until uploader exits DrainingReset slot"
+        );
+
+        // Uploader observes abort, exits reading, and releases DrainingReset -> Free
+        backend.finish_slot_upload_retry_or_abort(0, 2);
+        tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer did not wake after DrainingReset release")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            backend.slot_state(0),
+            SlotState::Active {
+                zone_id: 3,
+                uploading: false
+            }
+        );
+        let r3 = backend
+            .handle_read(3 * zone_sectors, (d3.len() / 512) as u32)
+            .await
+            .unwrap();
+        assert_eq!(r3, d3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn flush_and_fua_persist_wp_for_crash_recovery() {
+        let (dir, cfg, mk) = test_env("flush_recover", 4, 4);
+        let zone_sectors = cfg.zone_sectors();
+        let z2_start = 2 * zone_sectors;
+
+        let p1 = vec![0x11u8; 64 * 1024];
+        let p2 = vec![0x22u8; 64 * 1024];
+        let p3 = vec![0x33u8; 64 * 1024];
+        let p4 = vec![0x44u8; 64 * 1024];
+
+        {
+            let backend = make_backend(&dir, &cfg, Arc::clone(&mk), true).await;
+            // First write transitions Empty->Open (persisted)
+            backend.handle_write(z2_start, &p1, false).await.unwrap();
+            assert_eq!(backend.state.get_zone(2).unwrap().valid_bytes, 64 * 1024);
+
+            // Intermediate non-FUA appends advance memory wp but wait for flush
+            backend
+                .handle_write(z2_start + 128, &p2, false)
+                .await
+                .unwrap();
+            backend
+                .handle_write(z2_start + 256, &p3, false)
+                .await
+                .unwrap();
+            assert_eq!(backend.state.get_zone(2).unwrap().valid_bytes, 64 * 1024);
+
+            // handle_flush() persists wp_sector & valid_bytes in one batch transaction
+            backend.handle_flush().await.unwrap();
+            assert_eq!(backend.state.get_zone(2).unwrap().valid_bytes, 192 * 1024);
+            assert_eq!(backend.state.get_zone(2).unwrap().wp_sector, z2_start + 384);
+
+            // FUA write persists immediately without an explicit flush
+            backend
+                .handle_write(z2_start + 384, &p4, true)
+                .await
+                .unwrap();
+            assert_eq!(backend.state.get_zone(2).unwrap().valid_bytes, 256 * 1024);
+            assert_eq!(backend.state.get_zone(2).unwrap().wp_sector, z2_start + 512);
+        }
+
+        // Simulate abrupt restart: reload backend from disk and verify exact state & data
+        let backend2 = make_backend(&dir, &cfg, mk, false).await;
+        let rep = backend2.report_zones(z2_start, 1).await;
+        assert_eq!(rep[0].wp_sector, z2_start + 512);
+        assert_eq!(rep[0].valid_bytes, 256 * 1024);
+        assert_eq!(rep[0].staging_slot, Some(0));
+
+        let read_all = backend2.handle_read(z2_start, 512).await.unwrap();
+        assert_eq!(&read_all[0..64 * 1024], &p1[..]);
+        assert_eq!(&read_all[64 * 1024..128 * 1024], &p2[..]);
+        assert_eq!(&read_all[128 * 1024..192 * 1024], &p3[..]);
+        assert_eq!(&read_all[192 * 1024..256 * 1024], &p4[..]);
+
+        // Subsequent append continues cleanly at recovered WP
+        let p5 = vec![0x55u8; 64 * 1024];
+        backend2
+            .handle_write(z2_start + 512, &p5, true)
+            .await
+            .unwrap();
+        assert_eq!(backend2.state.get_zone(2).unwrap().valid_bytes, 320 * 1024);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_db_and_staging_files_auto_migration() {
+        let (dir, cfg, mk) = test_env("legacy_mig", 2, 2);
+        let zone_sectors = cfg.zone_sectors();
+        let zone_bytes = cfg.zone_size_bytes();
+
+        // 1. Manually construct a legacy SQLite DB WITHOUT `staging_slot` column
+        {
+            let conn = rusqlite::Connection::open(dir.join("state.db")).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE zones (
+                    zone_id        INTEGER PRIMARY KEY,
+                    is_conv        INTEGER NOT NULL,
+                    cond           INTEGER NOT NULL,
+                    wp_sector      INTEGER NOT NULL,
+                    generation     INTEGER NOT NULL,
+                    storage        INTEGER NOT NULL,
+                    valid_bytes    INTEGER NOT NULL,
+                    encrypted_size INTEGER NOT NULL,
+                    gdrive_file_id TEXT,
+                    gdrive_md5     TEXT
+                );
+                "#,
+            )
+            .unwrap();
+            for z in 0..cfg.nr_zones {
+                let is_conv = z < cfg.conv_zones;
+                let cond = if is_conv { 0i64 } else { ZONE_COND_EMPTY as i64 };
+                let wp = if is_conv {
+                    u64::MAX as i64
+                } else {
+                    ((z as u64) * zone_sectors) as i64
+                };
+                conn.execute(
+                    "INSERT INTO zones VALUES (?1, ?2, ?3, ?4, 1, 0, 0, 0, NULL, NULL)",
+                    rusqlite::params![z, if is_conv { 1 } else { 0 }, cond, wp],
+                )
+                .unwrap();
+            }
+            // Zone 2: OPEN in DB with stale 64 KiB wp, while legacy file actually has 192 KiB
+            conn.execute(
+                "UPDATE zones SET cond=?2, wp_sector=?3, valid_bytes=?4 WHERE zone_id=2",
+                rusqlite::params![
+                    2,
+                    ZONE_COND_IMP_OPEN as i64,
+                    (2 * zone_sectors + 128) as i64,
+                    (64 * 1024) as i64,
+                ],
+            )
+            .unwrap();
+            // Zone 3: FULL StagingPendingUpload with full 1 MiB legacy file
+            conn.execute(
+                "UPDATE zones SET cond=?2, wp_sector=?3, storage=1, valid_bytes=?4 WHERE zone_id=3",
+                rusqlite::params![
+                    3,
+                    ZONE_COND_FULL as i64,
+                    (4 * zone_sectors) as i64,
+                    zone_bytes as i64,
+                ],
+            )
+            .unwrap();
+        }
+
+        // Write legacy staging/zone_*.raw files
+        fs::create_dir_all(dir.join("staging")).unwrap();
+        let z2_bytes: Vec<u8> = (0..(192 * 1024)).map(|i| ((i * 13 + 1) & 0xff) as u8).collect();
+        let z3_bytes: Vec<u8> = (0..(zone_bytes as usize))
+            .map(|i| ((i * 17 + 5) & 0xff) as u8)
+            .collect();
+        let legacy_z2 = dir.join("staging").join("zone_000002.raw");
+        let legacy_z3 = dir.join("staging").join("zone_000003.raw");
+        fs::write(&legacy_z2, &z2_bytes).unwrap();
+        fs::write(&legacy_z3, &z3_bytes).unwrap();
+
+        // 2. Attempting to start with only 1 slot must refuse cleanly without deleting legacy files
+        let mut too_small_cfg = cfg.clone();
+        too_small_cfg.max_open_zones = 1;
+        too_small_cfg.max_active_zones = 1;
+        {
+            let state = Arc::new(StateStore::open(&dir).unwrap());
+            let gdrive = Arc::new(
+                GDriveClient::from_rclone_conf(
+                    &cfg.rclone_conf,
+                    "gdrive",
+                    "unit-test",
+                    10,
+                    0.0,
+                    4.0,
+                    Arc::clone(&state),
+                )
+                .unwrap(),
+            );
+            assert!(
+                ZonedBackend::new_for_test(too_small_cfg, state, gdrive, Arc::clone(&mk))
+                    .await
+                    .is_err()
+            );
+            assert!(legacy_z2.exists());
+            assert!(legacy_z3.exists());
+        }
+
+        // 3. Booting with 2 slots migrates both files losslessly into staging.bin and cleans legacy files
+        let backend = make_backend(&dir, &cfg, mk, false).await;
+        assert!(!legacy_z2.exists());
+        assert!(!legacy_z3.exists());
+        assert_eq!(
+            fs::metadata(backend.state.staging_file_path()).unwrap().len(),
+            2 * zone_bytes
+        );
+
+        let rec2 = backend.state.get_zone(2).unwrap();
+        let rec3 = backend.state.get_zone(3).unwrap();
+        assert_eq!(rec2.valid_bytes, 192 * 1024);
+        assert_eq!(rec2.wp_sector, 2 * zone_sectors + 384);
+        assert!(rec2.staging_slot.is_some());
+        assert_eq!(rec3.valid_bytes, zone_bytes);
+        assert_eq!(rec3.storage, StorageState::StagingPendingUpload);
+        assert!(rec3.staging_slot.is_some());
+        assert_ne!(rec2.staging_slot, rec3.staging_slot);
+
+        let r2 = backend
+            .handle_read(2 * zone_sectors, (z2_bytes.len() / 512) as u32)
+            .await
+            .unwrap();
+        assert_eq!(r2, z2_bytes);
+        let r3 = backend
+            .handle_read(3 * zone_sectors, (z3_bytes.len() / 512) as u32)
+            .await
+            .unwrap();
+        assert_eq!(r3, z3_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
