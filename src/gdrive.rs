@@ -1098,13 +1098,7 @@ impl GDriveClient {
                         tokio::time::sleep(Duration::from_secs(1800)).await;
                         continue;
                     }
-                    let retryable = msg.contains("RETRYABLE:")
-                        || msg.contains("error sending request")
-                        || msg.contains("timed out")
-                        || msg.contains("connection reset")
-                        || msg.contains("broken pipe")
-                        || msg.contains("http2 error");
-                    if !retryable || attempt == 10 {
+                    if !is_retryable_error(&e, &msg) || attempt == 10 {
                         return Err(e);
                     }
                     let jitter = (rand::random::<u64>() % 300) + 50;
@@ -1119,6 +1113,49 @@ impl GDriveClient {
         }
         unreachable!()
     }
+}
+
+fn is_retryable_error(err: &anyhow::Error, formatted_msg: &str) -> bool {
+    if formatted_msg.contains("PERMANENT:") {
+        return false;
+    }
+    if formatted_msg.contains("RETRYABLE:") {
+        return true;
+    }
+    for cause in err.chain() {
+        if let Some(re) = cause.downcast_ref::<reqwest::Error>() {
+            if re.is_timeout() || re.is_connect() || re.is_body() || re.is_decode() || re.is_request() {
+                return true;
+            }
+        }
+        if let Some(ioe) = cause.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            if matches!(
+                ioe.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+                    | ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+        }
+    }
+    let lower = formatted_msg.to_ascii_lowercase();
+    lower.contains("error sending request")
+        || lower.contains("error reading a body")
+        || lower.contains("error decoding response body")
+        || lower.contains("timed out")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("http2 error")
+        || lower.contains("short read")
 }
 
 fn parse_rclone_section(path: &Path, section: &str) -> Result<OAuthCreds> {
@@ -1223,5 +1260,34 @@ mod tests {
         tb.penalize(6.0); // drops from 4.0 -> -2.0 => next reserve is -3.0 => 150ms
         let w = tb.reserve();
         assert!(w >= Duration::from_millis(135) && w <= Duration::from_millis(165), "w={w:?}");
+    }
+
+    #[test]
+    fn retry_classifier_handles_case_and_io_body_errors() {
+        use super::is_retryable_error;
+
+        let e_reset_str = anyhow::anyhow!(
+            "error decoding response body: Connection reset by peer (os error 104)"
+        );
+        assert!(is_retryable_error(&e_reset_str, &format!("{e_reset_str:#}")));
+
+        let e_reset_io: anyhow::Error =
+            std::io::Error::from_raw_os_error(libc::ECONNRESET).into();
+        assert!(is_retryable_error(&e_reset_io, &format!("{e_reset_io:#}")));
+
+        let e_pipe = anyhow::anyhow!("Broken pipe (os error 32)");
+        assert!(is_retryable_error(&e_pipe, &format!("{e_pipe:#}")));
+
+        let e_short = anyhow::anyhow!("range_get short read on abc: expected 65536, got 1234");
+        assert!(is_retryable_error(&e_short, &format!("{e_short:#}")));
+
+        let e_503 = anyhow::anyhow!("RETRYABLE:503 Service Unavailable: backendError");
+        assert!(is_retryable_error(&e_503, &format!("{e_503:#}")));
+
+        let e_404 = anyhow::anyhow!("PERMANENT:404 Not Found: File not found");
+        assert!(!is_retryable_error(&e_404, &format!("{e_404:#}")));
+
+        let e_400 = anyhow::anyhow!("PERMANENT:400 Bad Request: invalid");
+        assert!(!is_retryable_error(&e_400, &format!("{e_400:#}")));
     }
 }
