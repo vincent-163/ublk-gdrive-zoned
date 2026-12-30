@@ -54,6 +54,7 @@ async fn main() -> Result<()> {
             daily_upload_limit_gib,
             max_upload_mibs,
             min_create_interval_ms,
+            upload_concurrency,
             read_cache_gib,
             read_chunk_kib,
             prefetch_ram_mib,
@@ -73,6 +74,7 @@ async fn main() -> Result<()> {
                 daily_upload_limit_gib,
                 max_upload_mibs,
                 min_create_interval_ms,
+                upload_concurrency,
                 read_cache_gib,
                 read_chunk_kib,
                 prefetch_ram_mib,
@@ -142,6 +144,7 @@ async fn main() -> Result<()> {
             status_file,
             daily_upload_limit_gib,
             max_upload_mibs,
+            upload_concurrency,
             read_rate_limit_rps,
             read_rate_burst,
             auto_restore,
@@ -173,6 +176,9 @@ async fn main() -> Result<()> {
             }
             if let Some(v) = max_upload_mibs {
                 cfg.max_upload_mibs = v;
+            }
+            if let Some(v) = upload_concurrency {
+                cfg.upload_concurrency = v;
             }
             if let Some(v) = read_rate_limit_rps {
                 cfg.read_rate_limit_rps = v;

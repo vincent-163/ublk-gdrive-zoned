@@ -475,6 +475,7 @@ pub struct ZonedBackend {
     inflight_reads: AsyncMutex<HashMap<CacheKey, watch::Receiver<bool>>>,
     upload_notify: Arc<Notify>,
     delete_notify: Arc<Notify>,
+    inflight_upload_bytes: Arc<StdMutex<u64>>,
     quota_throttled: AtomicBool,
     cloud_reads_total: Arc<AtomicU64>,
     cache_hits_total: AtomicU64,
@@ -482,6 +483,30 @@ pub struct ZonedBackend {
     deletes_completed_total: AtomicU64,
     bbr_dev_readahead_mib: AtomicU64,
     shutdown: AtomicBool,
+}
+
+/// RAII guard tracking estimated encrypted bytes of in-flight concurrent uploads so
+/// multiple upload workers share the 24h rolling quota ledger atomically without overshoot.
+struct QuotaReservationGuard {
+    inflight: Arc<StdMutex<u64>>,
+    bytes: u64,
+    released: bool,
+}
+
+impl QuotaReservationGuard {
+    fn release_now(&mut self) {
+        if !self.released {
+            let mut g = self.inflight.lock().unwrap();
+            *g = g.saturating_sub(self.bytes);
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for QuotaReservationGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
 }
 
 /// RAII guard ensuring an in-progress slot upload always clears `uploading` or releases
@@ -608,6 +633,7 @@ impl ZonedBackend {
             inflight_reads: AsyncMutex::new(HashMap::new()),
             upload_notify: Arc::new(Notify::new()),
             delete_notify: Arc::new(Notify::new()),
+            inflight_upload_bytes: Arc::new(StdMutex::new(0)),
             quota_throttled: AtomicBool::new(false),
             cloud_reads_total,
             cache_hits_total: AtomicU64::new(0),
@@ -644,7 +670,9 @@ impl ZonedBackend {
             return Ok(slot);
         }
         let mut rx = self.staging_freed_tx.subscribe();
-        let mut waited_secs = 0u64;
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(240);
+        let mut last_warn: Option<Instant> = None;
         loop {
             if self.shutdown.load(Ordering::Relaxed) {
                 return Err(libc::EIO);
@@ -653,25 +681,27 @@ impl ZonedBackend {
             if let Some(slot) = self.try_alloc_staging_slot(zone_id) {
                 return Ok(slot);
             }
-            if waited_secs == 0 || waited_secs % 15 == 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                // Avoid hitting kernel block timeout if upload quota is completely exhausted
+                return Err(libc::ENOSPC);
+            }
+            if last_warn.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(15)) {
                 warn!(
                     "all {} fixed staging slots ({:.2} GiB) occupied; applying backpressure while Google Drive uploads drain (waited {}s)",
                     self.cfg.staging_slot_count(),
                     self.cfg.staging_capacity_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
-                    waited_secs
+                    start.elapsed().as_secs()
                 );
+                last_warn = Some(now);
             }
             self.upload_notify.notify_one();
+            let sleep_dur = deadline.saturating_duration_since(now).min(Duration::from_secs(3));
             let _ = tokio::time::timeout(
-                Duration::from_secs(3),
+                sleep_dur,
                 rx.wait_for(|&v| v != seen || self.shutdown.load(Ordering::Relaxed)),
             )
             .await;
-            waited_secs += 3;
-            if waited_secs >= 240 {
-                // Avoid hitting kernel block timeout if upload quota is completely exhausted
-                return Err(libc::ENOSPC);
-            }
         }
     }
 
@@ -693,6 +723,39 @@ impl ZonedBackend {
         }
         if freed {
             self.notify_staging_freed();
+        }
+    }
+
+    pub(crate) fn is_zone_uploading(&self, zone_id: u32) -> bool {
+        let slots = self.staging_slots.lock().unwrap();
+        slots.iter().any(|s| {
+            matches!(
+                *s,
+                SlotState::Active {
+                    zone_id: zid,
+                    uploading: true
+                } if zid == zone_id
+            )
+        })
+    }
+
+    fn try_reserve_upload_quota(
+        &self,
+        needed_bytes: u64,
+        limit_bytes: u64,
+    ) -> Result<std::result::Result<QuotaReservationGuard, Duration>> {
+        let mut inflight = self.inflight_upload_bytes.lock().unwrap();
+        let total_needed = inflight.saturating_add(needed_bytes);
+        match self.state.quota_wait_duration(total_needed, limit_bytes)? {
+            Some(wait_dur) => Ok(Err(wait_dur)),
+            None => {
+                *inflight = total_needed;
+                Ok(Ok(QuotaReservationGuard {
+                    inflight: Arc::clone(&self.inflight_upload_bytes),
+                    bytes: needed_bytes,
+                    released: false,
+                }))
+            }
         }
     }
 
@@ -1657,188 +1720,274 @@ impl ZonedBackend {
         (staging_bytes, slots_used)
     }
 
+    async fn upload_single_zone_task(
+        self: Arc<Self>,
+        rec: ZoneRecord,
+        slot: u32,
+        mut quota_guard: QuotaReservationGuard,
+    ) -> (u32, bool) {
+        let staging_path = self.state.staging_file_path();
+        let base_offset = (slot as u64) * self.cfg.zone_size_bytes();
+        let per_worker_mibs = if self.cfg.max_upload_mibs > 0.0 {
+            self.cfg.max_upload_mibs / (self.cfg.upload_concurrency.max(1) as f64)
+        } else {
+            0.0
+        };
+        let mut slot_guard = UploadingSlotGuard::new(self.as_ref(), slot, rec.zone_id);
+
+        match self
+            .gdrive
+            .upload_encrypted_zone(
+                &staging_path,
+                base_offset,
+                rec.zone_id,
+                rec.generation,
+                false,
+                rec.valid_bytes,
+                &self.master_key,
+                per_worker_mibs,
+                None,
+                || self.is_slot_upload_aborted(slot, rec.zone_id),
+            )
+            .await
+        {
+            Ok(UploadZoneOutcome::Aborted) => {
+                info!(
+                    "aborted in-flight upload for zone {} gen {} slot {} (reset or shutdown)",
+                    rec.zone_id, rec.generation, slot
+                );
+                slot_guard.disarm();
+                self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
+                (rec.zone_id, false)
+            }
+            Ok(UploadZoneOutcome::Uploaded(obj)) => {
+                // Record actual uploaded bytes BEFORE releasing inflight reservation so the
+                // shared 24h ledger never dips below true consumption for sibling workers.
+                let _ = self.state.record_upload_bytes(obj.encrypted_size);
+                quota_guard.release_now();
+                // Commit under zone lock so we never race with ZONE_RESET
+                let _zlock = self.zone_locks[rec.zone_id as usize].lock().await;
+                match self.state.mark_zone_cloud_committed(
+                    rec.zone_id,
+                    rec.generation,
+                    &obj.file_id,
+                    &obj.md5_hex,
+                    obj.encrypted_size,
+                ) {
+                    Ok(true) => {
+                        {
+                            let mut zones = self.zones.write().await;
+                            let z = &mut zones[rec.zone_id as usize];
+                            if z.generation == rec.generation {
+                                z.storage = StorageState::CloudCommitted;
+                                z.gdrive_file_id = Some(obj.file_id.clone());
+                                z.gdrive_md5 = Some(obj.md5_hex.clone());
+                                z.encrypted_size = obj.encrypted_size;
+                                z.staging_slot = None;
+                            }
+                        }
+                        slot_guard.disarm();
+                        self.finish_slot_upload_commit(slot, rec.zone_id);
+                        self.uploads_completed_total.fetch_add(1, Ordering::Relaxed);
+                        (rec.zone_id, false)
+                    }
+                    Ok(false) => {
+                        // Zone was reset while upload was in flight -> delete stale cloud file
+                        // and release the DrainingReset slot.
+                        warn!(
+                            "zone {} gen {} was reset during upload; deleting stale file_id={}",
+                            rec.zone_id, rec.generation, obj.file_id
+                        );
+                        slot_guard.disarm();
+                        self.finish_slot_upload_commit(slot, rec.zone_id);
+                        let _ = self.state.enqueue_delete(
+                            &obj.file_id,
+                            rec.zone_id,
+                            rec.generation,
+                        );
+                        self.delete_notify.notify_one();
+                        (rec.zone_id, false)
+                    }
+                    Err(e) => {
+                        error!("failed to commit zone {} in state.db: {e:#}", rec.zone_id);
+                        slot_guard.disarm();
+                        self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
+                        (rec.zone_id, true)
+                    }
+                }
+            }
+            Err(e) => {
+                error!(
+                    "failed to upload zone {} gen {} slot {}: {e:#}; will retry",
+                    rec.zone_id, rec.generation, slot
+                );
+                slot_guard.disarm();
+                self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
+                (rec.zone_id, true)
+            }
+        }
+    }
+
     async fn uploader_loop(self: Arc<Self>) {
-        info!("background encrypted uploader started (daily limit: {:.1} GiB, max speed: {:.1} MiB/s)",
-              self.cfg.daily_upload_limit_gib, self.cfg.max_upload_mibs);
+        let max_conc = self.cfg.upload_concurrency.max(1);
+        info!(
+            "background encrypted uploader started (concurrency: {}, daily limit: {:.1} GiB, max speed: {:.1} MiB/s)",
+            max_conc, self.cfg.daily_upload_limit_gib, self.cfg.max_upload_mibs
+        );
+
+        let mut join_set: tokio::task::JoinSet<(u32, bool)> = tokio::task::JoinSet::new();
+        let mut retry_after: HashMap<u32, Instant> = HashMap::new();
+        let mut quota_pause_until: Option<Instant> = None;
+
         loop {
+            // Reap any already-completed upload workers without blocking
+            while let Some(res) = join_set.try_join_next() {
+                if let Ok((zone_id, failed)) = res {
+                    if failed {
+                        retry_after.insert(zone_id, Instant::now() + Duration::from_secs(10));
+                    } else {
+                        retry_after.remove(&zone_id);
+                    }
+                }
+            }
+
             if self.shutdown.load(Ordering::Relaxed) {
                 break;
             }
-            let pending = match self.state.list_pending_uploads() {
-                Ok(v) => v,
-                Err(e) => {
-                    error!("failed to query pending uploads: {e:#}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                }
-            };
-            if pending.is_empty() {
-                self.quota_throttled.store(false, Ordering::Relaxed);
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    self.upload_notify.notified(),
-                )
-                .await;
-                continue;
+
+            let now = Instant::now();
+            retry_after.retain(|_, &mut until| until > now);
+            if quota_pause_until.is_some_and(|until| until <= now) {
+                quota_pause_until = None;
             }
 
-            let limit_bytes = self.cfg.daily_upload_limit_bytes();
-            let mut uploaded_any = false;
-            let staging_path = self.state.staging_file_path();
-            let zone_bytes = self.cfg.zone_size_bytes();
-
-            for rec in pending {
-                if self.shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                // Check 24h rolling quota BEFORE marking slot `uploading = true` so a concurrent
-                // ZONE_RESET during quota sleep frees the slot immediately instead of DrainingReset.
-                let est_enc_bytes = crate::crypto::encrypted_size_for_plain(rec.valid_bytes);
-                match self.state.quota_wait_duration(est_enc_bytes, limit_bytes) {
-                    Ok(Some(wait_dur)) => {
-                        self.quota_throttled.store(true, Ordering::Relaxed);
-                        warn!(
-                            "24h upload quota throttle active (limit={:.1} GiB); pausing upload of zone {} for {}s",
-                            self.cfg.daily_upload_limit_gib,
-                            rec.zone_id,
-                            wait_dur.as_secs()
-                        );
-                        tokio::time::sleep(wait_dur.min(Duration::from_secs(60))).await;
-                        break;
-                    }
-                    Ok(None) => {
-                        self.quota_throttled.store(false, Ordering::Relaxed);
-                    }
+            // Dispatch up to `max_conc` concurrent zone uploads while respecting shared 24h
+            // quota ledger, per-zone failure cooldowns, and GDrive file-creation pacing.
+            if join_set.len() < max_conc && quota_pause_until.is_none() {
+                let pending = match self.state.list_pending_uploads() {
+                    Ok(v) => v,
                     Err(e) => {
-                        error!("quota ledger check error: {e:#}");
+                        error!("failed to query pending uploads: {e:#}");
                         tokio::time::sleep(Duration::from_secs(5)).await;
-                        break;
+                        continue;
                     }
+                };
+
+                if pending.is_empty() && join_set.is_empty() {
+                    self.quota_throttled.store(false, Ordering::Relaxed);
                 }
 
-                // Atomically verify zone state and mark staging slot `uploading = true` under zone_lock
-                let slot = {
-                    let _zlock = self.zone_locks[rec.zone_id as usize].lock().await;
-                    let cur = {
-                        let zones = self.zones.read().await;
-                        zones[rec.zone_id as usize].clone()
-                    };
-                    if cur.generation != rec.generation
-                        || cur.storage != StorageState::StagingPendingUpload
+                let limit_bytes = self.cfg.daily_upload_limit_bytes();
+                for rec in pending {
+                    if join_set.len() >= max_conc || self.shutdown.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if retry_after.contains_key(&rec.zone_id) || self.is_zone_uploading(rec.zone_id)
                     {
                         continue;
                     }
-                    let Some(slot) = cur.staging_slot else {
-                        warn!(
-                            "pending upload zone {} gen {} missing staging_slot (likely reset concurrently)",
-                            rec.zone_id, rec.generation
-                        );
+
+                    // Check & reserve 24h rolling quota BEFORE marking slot `uploading = true`
+                    // so a concurrent ZONE_RESET during quota throttle frees the slot immediately.
+                    let est_enc_bytes = crate::crypto::encrypted_size_for_plain(rec.valid_bytes);
+                    let quota_guard = match self.try_reserve_upload_quota(est_enc_bytes, limit_bytes)
+                    {
+                        Ok(Ok(g)) => {
+                            self.quota_throttled.store(false, Ordering::Relaxed);
+                            g
+                        }
+                        Ok(Err(wait_dur)) => {
+                            self.quota_throttled.store(true, Ordering::Relaxed);
+                            let capped = wait_dur.min(Duration::from_secs(60));
+                            warn!(
+                                "24h upload quota throttle active (limit={:.1} GiB, in_flight={}); pausing upload of zone {} for {}s",
+                                self.cfg.daily_upload_limit_gib,
+                                join_set.len(),
+                                rec.zone_id,
+                                capped.as_secs()
+                            );
+                            quota_pause_until = Some(Instant::now() + capped);
+                            break;
+                        }
+                        Err(e) => {
+                            error!("quota ledger check error: {e:#}");
+                            quota_pause_until = Some(Instant::now() + Duration::from_secs(5));
+                            break;
+                        }
+                    };
+
+                    // Atomically verify zone state and mark staging slot `uploading = true`
+                    let slot_opt = {
+                        let _zlock = self.zone_locks[rec.zone_id as usize].lock().await;
+                        let cur = {
+                            let zones = self.zones.read().await;
+                            zones[rec.zone_id as usize].clone()
+                        };
+                        if cur.generation != rec.generation
+                            || cur.storage != StorageState::StagingPendingUpload
+                        {
+                            None
+                        } else if let Some(slot) = cur.staging_slot {
+                            if self.begin_slot_upload(slot, rec.zone_id) {
+                                Some(slot)
+                            } else {
+                                None
+                            }
+                        } else {
+                            warn!(
+                                "pending upload zone {} gen {} missing staging_slot (likely reset concurrently)",
+                                rec.zone_id, rec.generation
+                            );
+                            None
+                        }
+                    };
+
+                    let Some(slot) = slot_opt else {
+                        drop(quota_guard);
                         continue;
                     };
-                    if !self.begin_slot_upload(slot, rec.zone_id) {
-                        warn!(
-                            "staging slot {} for zone {} gen {} not active/idle; skipping",
-                            slot, rec.zone_id, rec.generation
-                        );
-                        continue;
-                    }
-                    slot
-                };
 
-                let mut slot_guard = UploadingSlotGuard::new(self.as_ref(), slot, rec.zone_id);
-                let base_offset = (slot as u64) * zone_bytes;
-
-                match self
-                    .gdrive
-                    .upload_encrypted_zone(
-                        &staging_path,
-                        base_offset,
-                        rec.zone_id,
-                        rec.generation,
-                        false,
-                        rec.valid_bytes,
-                        &self.master_key,
-                        self.cfg.max_upload_mibs,
-                        None,
-                        || self.is_slot_upload_aborted(slot, rec.zone_id),
-                    )
-                    .await
-                {
-                    Ok(UploadZoneOutcome::Aborted) => {
-                        info!(
-                            "aborted in-flight upload for zone {} gen {} slot {} (reset or shutdown)",
-                            rec.zone_id, rec.generation, slot
-                        );
-                        slot_guard.disarm();
-                        self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
-                    }
-                    Ok(UploadZoneOutcome::Uploaded(obj)) => {
-                        let _ = self.state.record_upload_bytes(obj.encrypted_size);
-                        // Commit under zone lock so we never race with ZONE_RESET
-                        let _zlock = self.zone_locks[rec.zone_id as usize].lock().await;
-                        match self.state.mark_zone_cloud_committed(
-                            rec.zone_id,
-                            rec.generation,
-                            &obj.file_id,
-                            &obj.md5_hex,
-                            obj.encrypted_size,
-                        ) {
-                            Ok(true) => {
-                                {
-                                    let mut zones = self.zones.write().await;
-                                    let z = &mut zones[rec.zone_id as usize];
-                                    if z.generation == rec.generation {
-                                        z.storage = StorageState::CloudCommitted;
-                                        z.gdrive_file_id = Some(obj.file_id.clone());
-                                        z.gdrive_md5 = Some(obj.md5_hex.clone());
-                                        z.encrypted_size = obj.encrypted_size;
-                                        z.staging_slot = None;
-                                    }
-                                }
-                                slot_guard.disarm();
-                                self.finish_slot_upload_commit(slot, rec.zone_id);
-                                self.uploads_completed_total.fetch_add(1, Ordering::Relaxed);
-                                uploaded_any = true;
-                            }
-                            Ok(false) => {
-                                // Zone was reset while upload was in flight -> delete stale cloud file
-                                // and release the DrainingReset slot.
-                                warn!(
-                                    "zone {} gen {} was reset during upload; deleting stale file_id={}",
-                                    rec.zone_id, rec.generation, obj.file_id
-                                );
-                                slot_guard.disarm();
-                                self.finish_slot_upload_commit(slot, rec.zone_id);
-                                let _ = self.state.enqueue_delete(
-                                    &obj.file_id,
-                                    rec.zone_id,
-                                    rec.generation,
-                                );
-                                self.delete_notify.notify_one();
-                            }
-                            Err(e) => {
-                                error!("failed to commit zone {} in state.db: {e:#}", rec.zone_id);
-                                slot_guard.disarm();
-                                self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        error!(
-                            "failed to upload zone {} gen {} slot {}: {e:#}; will retry",
-                            rec.zone_id, rec.generation, slot
-                        );
-                        slot_guard.disarm();
-                        self.finish_slot_upload_retry_or_abort(slot, rec.zone_id);
-                        tokio::time::sleep(Duration::from_secs(10)).await;
-                        break;
-                    }
+                    let worker = Arc::clone(&self);
+                    join_set.spawn(async move {
+                        worker
+                            .upload_single_zone_task(rec, slot, quota_guard)
+                            .await
+                    });
                 }
             }
 
-            if !uploaded_any && !self.shutdown.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let now = Instant::now();
+            let mut wait_dur = Duration::from_secs(5);
+            if let Some(until) = quota_pause_until {
+                wait_dur = until.saturating_duration_since(now).max(Duration::from_millis(50));
+            } else if join_set.len() < max_conc {
+                if let Some(earliest) = retry_after.values().min().copied() {
+                    let rem = earliest.saturating_duration_since(now).max(Duration::from_millis(50));
+                    wait_dur = wait_dur.min(rem);
+                }
+            }
+
+            if join_set.is_empty() {
+                let _ = tokio::time::timeout(wait_dur, self.upload_notify.notified()).await;
+            } else {
+                let has_spare_slot = join_set.len() < max_conc && quota_pause_until.is_none();
+                tokio::select! {
+                    Some(res) = join_set.join_next() => {
+                        if let Ok((zone_id, failed)) = res {
+                            if failed {
+                                retry_after.insert(zone_id, Instant::now() + Duration::from_secs(10));
+                            } else {
+                                retry_after.remove(&zone_id);
+                            }
+                        }
+                    }
+                    _ = self.upload_notify.notified(), if has_spare_slot => {}
+                    _ = tokio::time::sleep(wait_dur) => {}
+                }
             }
         }
     }
@@ -2266,6 +2415,7 @@ mod tests {
             daily_upload_limit_gib: 10.0,
             max_upload_mibs: 0.0,
             min_create_interval_ms: 10,
+            upload_concurrency: 2,
             read_cache_gib: 0.0,
             read_chunk_kib: 64,
             prefetch_ram_mib: 16,
@@ -2692,6 +2842,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3, z3_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_upload_quota_reservation_and_slot_claim_isolation() {
+        let (dir, mut cfg, mk) = test_env("conc_upload", 2, 4);
+        cfg.daily_upload_limit_gib = 1.0;
+        let backend = make_backend(&dir, &cfg, mk, true).await;
+        let zone_sectors = cfg.zone_sectors();
+        let gib = cfg.daily_upload_limit_bytes();
+
+        // Fill and finish two distinct zones (2 and 3) into two separate staging slots
+        let d2 = vec![0xA1u8; 64 * 1024];
+        let d3 = vec![0xB2u8; 64 * 1024];
+        backend.handle_write(2 * zone_sectors, &d2, false).await.unwrap();
+        backend.handle_write(3 * zone_sectors, &d3, false).await.unwrap();
+        backend.handle_zone_finish(2 * zone_sectors).await.unwrap();
+        backend.handle_zone_finish(3 * zone_sectors).await.unwrap();
+
+        let s2 = backend.state.get_zone(2).unwrap().staging_slot.unwrap();
+        let s3 = backend.state.get_zone(3).unwrap().staging_slot.unwrap();
+        assert_ne!(s2, s3);
+
+        // Two workers can claim distinct zones concurrently, while a duplicate claim on zone 2 is rejected
+        assert!(backend.begin_slot_upload(s2, 2));
+        assert!(backend.is_zone_uploading(2));
+        assert!(!backend.begin_slot_upload(s2, 2));
+        assert!(backend.begin_slot_upload(s3, 3));
+        assert!(backend.is_zone_uploading(3));
+
+        // Shared 24h quota reservation accounts for in-flight bytes across concurrent workers
+        let g1 = backend
+            .try_reserve_upload_quota(600 * 1024 * 1024, gib)
+            .unwrap()
+            .expect("first 600 MiB reservation should succeed");
+        let g2 = backend
+            .try_reserve_upload_quota(500 * 1024 * 1024, gib)
+            .unwrap();
+        assert!(
+            g2.is_err(),
+            "second 500 MiB reservation must block because 600+500 MiB > 1 GiB limit"
+        );
+        let g3 = backend
+            .try_reserve_upload_quota(400 * 1024 * 1024, gib)
+            .unwrap()
+            .expect("400 MiB reservation fits within 1 GiB alongside 600 MiB in-flight");
+        drop(g1);
+        // After dropping g1, 600 MiB is immediately available again
+        let _g4 = backend
+            .try_reserve_upload_quota(600 * 1024 * 1024, gib)
+            .unwrap()
+            .expect("releasing first reservation must restore quota headroom");
+        drop(g3);
+
+        backend.finish_slot_upload_retry_or_abort(s2, 2);
+        backend.finish_slot_upload_retry_or_abort(s3, 3);
+        assert!(!backend.is_zone_uploading(2));
+        assert!(!backend.is_zone_uploading(3));
 
         let _ = fs::remove_dir_all(&dir);
     }

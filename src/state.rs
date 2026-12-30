@@ -760,6 +760,7 @@ mod tests {
             daily_upload_limit_gib: 1.0,
             max_upload_mibs: 0.0,
             min_create_interval_ms: 100,
+            upload_concurrency: 2,
             read_cache_gib: 1.0,
             read_chunk_kib: 1024,
             prefetch_ram_mib: 64,

@@ -21,7 +21,7 @@ Designed primarily to pair with zoned-enabled **[bcachefs](https://github.com/vi
 
 - **Google Drive v3 Native Backend, Upload Quota Governor & Read Token Bucket**
   - Reads OAuth2 credentials (`client_id`, `client_secret`, `token`) from an existing `rclone.conf` section and refreshes access tokens automatically over HTTP/2 (`reqwest` + `rustls`).
-  - Sealed (`FULL` / `FINISH`) SWR zones are uploaded asynchronously via 16 MiB chunked Resumable Uploads, verified against Google Drive's `md5Checksum`, and their fixed slot in `<data_dir>/staging.bin` is immediately released for reuse.
+  - Sealed (`FULL` / `FINISH`) SWR zones are uploaded asynchronously via concurrent 16 MiB chunked Resumable Uploads (`--upload-concurrency`, default `2`, with a `60s` per-chunk PUT timeout and `bytes */total` resumable offset probing for fast recovery from stalled TCP connections), verified against Google Drive's `md5Checksum`, and their fixed slot in `<data_dir>/staging.bin` is immediately released for reuse.
   - Built-in **rolling 24-hour upload quota governor** (default `--daily-upload-limit-gib 700` to stay safely under Google Drive's hard 750 GiB/24h upload limit) plus optional bandwidth cap and file-creation rate limiter.
   - Built-in **GCRA debt-based token-bucket read rate limiter** (default `--read-rate-limit-rps 20.0`, `--read-rate-burst 12.0` ≈ `1,200 reads/min` = `240,000` quota units/min, safely below Google Drive's `325,000` quota units/min per-user cap). Smoothly paces concurrent reads without lock-held sleeps or 403/429 backoff sawtooth jitter, and acquires tokens *before* BBR TTFB timing so pacing never skews `RTprop`.
   - `REQ_OP_ZONE_RESET` increments the zone's generation atomically and permanently deletes the obsolete encrypted object from Google Drive (bypassing Trash). Empty zones consume **0 bytes** on Google Drive.
@@ -142,9 +142,9 @@ staging_capacity_bytes = max_active_zones × zone_size_bytes
 
 There is **no independent `--max-staging-gib` option** — setting `max_active_zones` directly fixes both the hardware active-zone ceiling and the exact local SSD footprint of `staging.bin` (default `32 × 256 MiB = 8.0 GiB`).
 
-### Why `max_active_zones == max_open_zones` for `bcachefs`
+### Choosing `max_active_zones >= max_open_zones` for `bcachefs`
 
-`bcachefs` never issues `ZONE_CLOSE` on SWR zones (every active non-full zone stays implicitly open until filled or finished), so its effective hardware concurrency limit is `effective_max_open = min(max_open_zones, max_active_zones)`. Setting `max_active_zones > max_open_zones` allocates extra `staging.bin` slots that `bcachefs` cannot use concurrently; therefore **keep `max_active_zones == max_open_zones`** (default **`32` / `32`**).
+`bcachefs` never issues `ZONE_CLOSE` on SWR zones (every active non-full zone stays implicitly open until filled or finished), so its effective hardware open-zone limit is `effective_max_open = min(max_open_zones, max_active_zones)`. Setting `max_active_zones == max_open_zones` (default **`32` / `32`**, `8.0 GiB` `staging.bin`) minimizes SSD footprint; setting `max_active_zones > max_open_zones` (e.g., **`32` / `48`**, `12.0 GiB` `staging.bin`) keeps `bcachefs` strictly at `<= 32` open zones while reserving dedicated fixed staging slots (`max_active_zones - max_open_zones`) as an upload buffer for `FULL` `StagingPendingUpload` zones during transient Google Drive upload slowdowns.
 
 ### Minimum & Recommended Values
 

@@ -71,6 +71,10 @@ pub enum Command {
         #[arg(long, default_value_t = 400)]
         min_create_interval_ms: u64,
 
+        /// Number of concurrent encrypted zone uploads to Google Drive (default 2, range 1..=8)
+        #[arg(long, default_value_t = 2)]
+        upload_concurrency: usize,
+
         /// Max local SSD read cache capacity in GiB
         #[arg(long, default_value_t = 4.0)]
         read_cache_gib: f64,
@@ -119,6 +123,10 @@ pub enum Command {
         /// Override max upload speed (MiB/s) at runtime
         #[arg(long)]
         max_upload_mibs: Option<f64>,
+
+        /// Override concurrent encrypted zone upload workers at runtime (range 1..=8)
+        #[arg(long)]
+        upload_concurrency: Option<usize>,
 
         /// Override Google Drive Range GET token-bucket rate limit (req/s, 0 = unlimited)
         #[arg(long)]
@@ -238,6 +246,8 @@ pub struct DaemonConfig {
     pub daily_upload_limit_gib: f64,
     pub max_upload_mibs: f64,
     pub min_create_interval_ms: u64,
+    #[serde(default = "default_upload_concurrency")]
+    pub upload_concurrency: usize,
     pub read_cache_gib: f64,
     pub read_chunk_kib: u64,
     #[serde(default = "default_prefetch_ram_mib")]
@@ -246,6 +256,10 @@ pub struct DaemonConfig {
     pub read_rate_limit_rps: f64,
     #[serde(default = "default_read_rate_burst")]
     pub read_rate_burst: f64,
+}
+
+fn default_upload_concurrency() -> usize {
+    2
 }
 
 fn default_prefetch_ram_mib() -> usize {
@@ -282,6 +296,12 @@ impl DaemonConfig {
             bail!(
                 "daily_upload_limit_gib ({}) must be in (0, 745] to stay under GDrive's 750 GiB/24h hard limit",
                 self.daily_upload_limit_gib
+            );
+        }
+        if self.upload_concurrency == 0 || self.upload_concurrency > 8 {
+            bail!(
+                "upload_concurrency ({}) must be in 1..=8",
+                self.upload_concurrency
             );
         }
         if self.read_chunk_kib == 0 || self.read_chunk_kib % 64 != 0 {
@@ -356,11 +376,13 @@ mod tests {
                 max_open_zones,
                 max_active_zones,
                 zone_size_mib,
+                upload_concurrency,
                 ..
             } => {
                 assert_eq!(max_open_zones, 32);
                 assert_eq!(max_active_zones, 32);
                 assert_eq!(zone_size_mib, 256);
+                assert_eq!(upload_concurrency, 2);
             }
             other => panic!("expected Init command, got {other:?}"),
         }
@@ -401,10 +423,11 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.staging_slot_count(), 32);
         assert_eq!(cfg.staging_capacity_bytes(), 32 * 256 * 1024 * 1024);
+        assert_eq!(cfg.upload_concurrency, 2);
     }
 
     #[test]
-    fn validate_enforces_active_ge_open() {
+    fn validate_enforces_active_ge_open_and_upload_concurrency() {
         let mut cfg: DaemonConfig = serde_json::from_str(
             r#"{
                 "zone_size_mib": 256,
@@ -426,6 +449,12 @@ mod tests {
         .unwrap();
         assert!(cfg.validate().is_err());
         cfg.max_active_zones = 32;
+        assert!(cfg.validate().is_ok());
+        cfg.upload_concurrency = 0;
+        assert!(cfg.validate().is_err());
+        cfg.upload_concurrency = 9;
+        assert!(cfg.validate().is_err());
+        cfg.upload_concurrency = 2;
         assert!(cfg.validate().is_ok());
     }
 }

@@ -22,6 +22,44 @@ const OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 /// Resumable upload chunk size: 16 MiB (must be a multiple of 256 KiB per Google Drive API spec).
 const UPLOAD_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
+/// Per-16-MiB-chunk resumable upload HTTP PUT timeout.
+/// 60s (~0.27 MiB/s floor) catches dead/blackholed TCP sockets (e.g. Linux os error 110)
+/// 3x faster than the old 180s client timeout so stalled streams recover well inside ublk's
+/// 270s I/O timeout window.
+const UPLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Timeout for Google Drive resumable upload status probe (`PUT Content-Range: bytes */<total>`).
+const RESUMABLE_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Max retry attempts for a single 16 MiB resumable chunk PUT before failing the session cleanly.
+const MAX_UPLOAD_CHUNK_ATTEMPTS: u32 = 5;
+
+#[derive(Debug)]
+enum ChunkPutOutcome {
+    Committed(Option<DriveFileEntry>),
+    Aborted,
+}
+
+#[derive(Debug)]
+enum ResumableProbe {
+    Done(DriveFileEntry),
+    NextOffset(u64),
+    RestartSession,
+}
+
+/// Parse Google Drive's `308 Resume Incomplete` `Range` header (`bytes=0-<inclusive_end>`).
+fn parse_resumable_range_end(hdr: &str) -> Option<u64> {
+    let s = hdr.trim();
+    let rest = s.strip_prefix("bytes=")?;
+    let (start_s, end_s) = rest.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    if start != 0 || end < start {
+        return None;
+    }
+    Some(end)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct RcloneTokenJson {
     access_token: String,
@@ -166,6 +204,7 @@ pub struct GDriveClient {
     http: Client,
     oauth: Mutex<OAuthCreds>,
     folder_ids: Mutex<HashMap<String, String>>,
+    folder_create_lock: Mutex<()>,
     create_gate: Mutex<Instant>,
     min_create_interval: Duration,
     read_limiter: ReadTokenBucket,
@@ -191,15 +230,16 @@ impl GDriveClient {
             .http1_only()
             .pool_max_idle_per_host(32)
             .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(180))
+            .tcp_keepalive(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(90))
             .build()?;
 
         Ok(Self {
             http,
             oauth: Mutex::new(creds),
             folder_ids: Mutex::new(HashMap::new()),
+            folder_create_lock: Mutex::new(()),
             create_gate: Mutex::new(Instant::now() - Duration::from_secs(10)),
             min_create_interval: Duration::from_millis(min_create_interval_ms),
             read_limiter: ReadTokenBucket::new(read_rate_limit_rps, read_rate_burst),
@@ -284,6 +324,15 @@ impl GDriveClient {
 
     async fn ensure_folder(&self, parent_id: Option<&str>, name: &str) -> Result<String> {
         let cache_key = format!("folder:{}:{}", parent_id.unwrap_or("root"), name);
+        {
+            let map = self.folder_ids.lock().await;
+            if let Some(id) = map.get(&cache_key) {
+                return Ok(id.clone());
+            }
+        }
+        // Serialize slow-path lookup/creation so concurrent uploaders targeting a new
+        // zone bucket folder never race and create duplicate Google Drive folders.
+        let _create_guard = self.folder_create_lock.lock().await;
         {
             let map = self.folder_ids.lock().await;
             if let Some(id) = map.get(&cache_key) {
@@ -514,35 +563,23 @@ impl GDriveClient {
             md5.update(&slice);
 
             let range_start = sent_offset;
-            let range_end = sent_offset + (slice.len() as u64) - 1;
-            let content_range = format!("bytes {range_start}-{range_end}/{encrypted_total}");
 
             let t0 = Instant::now();
-            let entry = self
-                .with_retry("put_resumable_chunk", || {
-                    let uri = upload_uri.clone();
-                    let cr = content_range.clone();
-                    let body = slice.clone();
-                    async move {
-                        let resp = self
-                            .http
-                            .put(&uri)
-                            .header(header::CONTENT_TYPE, "application/octet-stream")
-                            .header(header::CONTENT_RANGE, &cr)
-                            .header(header::CONTENT_LENGTH, body.len())
-                            .body(body)
-                            .send()
-                            .await?;
-                        let st = resp.status();
-                        if st == StatusCode::PERMANENT_REDIRECT || st.as_u16() == 308 {
-                            return Ok(None);
-                        }
-                        let resp = self.check_status(resp).await?;
-                        let entry: DriveFileEntry = resp.json().await?;
-                        Ok(Some(entry))
-                    }
-                })
-                .await?;
+            let entry = match self
+                .put_resumable_chunk_with_timeout(
+                    "put_resumable_chunk",
+                    &upload_uri,
+                    range_start,
+                    encrypted_total,
+                    &slice,
+                    UPLOAD_CHUNK_TIMEOUT,
+                    &abort_check,
+                )
+                .await?
+            {
+                ChunkPutOutcome::Aborted => return Ok(UploadZoneOutcome::Aborted),
+                ChunkPutOutcome::Committed(e) => e,
+            };
 
             sent_offset += slice.len() as u64;
             if let Some(e) = entry {
@@ -861,35 +898,23 @@ impl GDriveClient {
             let slice: Vec<u8> = pending_ct.drain(..send_len).collect();
             md5.update(&slice);
             let range_start = sent_offset;
-            let range_end = sent_offset + (slice.len() as u64) - 1;
-            let content_range = format!("bytes {range_start}-{range_end}/{encrypted_total}");
 
             let t0 = Instant::now();
-            let entry = self
-                .with_retry("put_meta_stream_chunk", || {
-                    let uri = upload_uri.clone();
-                    let cr = content_range.clone();
-                    let body = slice.clone();
-                    async move {
-                        let resp = self
-                            .http
-                            .put(&uri)
-                            .header(header::CONTENT_TYPE, "application/octet-stream")
-                            .header(header::CONTENT_RANGE, &cr)
-                            .header(header::CONTENT_LENGTH, body.len())
-                            .body(body)
-                            .send()
-                            .await?;
-                        let st = resp.status();
-                        if st == StatusCode::PERMANENT_REDIRECT || st.as_u16() == 308 {
-                            return Ok(None);
-                        }
-                        let resp = self.check_status(resp).await?;
-                        let entry: DriveFileEntry = resp.json().await?;
-                        Ok(Some(entry))
-                    }
-                })
-                .await?;
+            let entry = match self
+                .put_resumable_chunk_with_timeout(
+                    "put_meta_stream_chunk",
+                    &upload_uri,
+                    range_start,
+                    encrypted_total,
+                    &slice,
+                    UPLOAD_CHUNK_TIMEOUT,
+                    &|| false,
+                )
+                .await?
+            {
+                ChunkPutOutcome::Aborted => unreachable!(),
+                ChunkPutOutcome::Committed(e) => e,
+            };
             sent_offset += slice.len() as u64;
             if let Some(e) = entry {
                 final_entry = Some(e);
@@ -1051,6 +1076,202 @@ impl GDriveClient {
             }
         })
         .await
+    }
+
+    /// Query Google Drive's resumable upload session to learn the exact next expected byte
+    /// offset after a chunk PUT timeout or transient connection drop.
+    async fn query_resumable_offset(
+        &self,
+        upload_uri: &str,
+        encrypted_total: u64,
+    ) -> Result<ResumableProbe> {
+        let resp = self
+            .http
+            .put(upload_uri)
+            .timeout(RESUMABLE_STATUS_TIMEOUT)
+            .header(header::CONTENT_LENGTH, 0)
+            .header(header::CONTENT_RANGE, format!("bytes */{encrypted_total}"))
+            .send()
+            .await?;
+        let st = resp.status();
+        if st.is_success() {
+            let entry: DriveFileEntry = resp.json().await?;
+            return Ok(ResumableProbe::Done(entry));
+        }
+        if st == StatusCode::PERMANENT_REDIRECT || st.as_u16() == 308 {
+            let next_off = resp
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_resumable_range_end)
+                .map(|end| end.saturating_add(1))
+                .unwrap_or(0);
+            return Ok(ResumableProbe::NextOffset(next_off));
+        }
+        if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
+            return Ok(ResumableProbe::RestartSession);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        bail!("resumable offset probe failed ({st}): {body}");
+    }
+
+    /// Upload a single resumable chunk `[range_start, range_start + slice.len())` with an
+    /// explicit per-chunk timeout, abort awareness, `308` partial-Range resumption, and
+    /// `bytes */total` server-offset probing after timeouts/resets.
+    #[allow(clippy::too_many_arguments)]
+    async fn put_resumable_chunk_with_timeout<A>(
+        &self,
+        op: &str,
+        upload_uri: &str,
+        range_start: u64,
+        encrypted_total: u64,
+        slice: &[u8],
+        chunk_timeout: Duration,
+        abort_check: &A,
+    ) -> Result<ChunkPutOutcome>
+    where
+        A: Fn() -> bool,
+    {
+        if slice.is_empty() {
+            return Ok(ChunkPutOutcome::Committed(None));
+        }
+        let range_end = range_start + (slice.len() as u64) - 1;
+        let mut cur_offset = range_start;
+        let mut backoff_ms = 500u64;
+        let mut attempt = 0u32;
+        let mut partial_steps = 0u32;
+
+        loop {
+            if abort_check() {
+                return Ok(ChunkPutOutcome::Aborted);
+            }
+            let rel = (cur_offset - range_start) as usize;
+            let body = slice[rel..].to_vec();
+            let content_range = format!("bytes {cur_offset}-{range_end}/{encrypted_total}");
+
+            let req_res = self
+                .http
+                .put(upload_uri)
+                .timeout(chunk_timeout)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_RANGE, &content_range)
+                .header(header::CONTENT_LENGTH, body.len())
+                .body(body)
+                .send()
+                .await;
+
+            let err: anyhow::Error = match req_res {
+                Ok(resp) => {
+                    let st = resp.status();
+                    if st == StatusCode::PERMANENT_REDIRECT || st.as_u16() == 308 {
+                        if let Some(ack_end) = resp
+                            .headers()
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_resumable_range_end)
+                        {
+                            if ack_end >= range_end {
+                                return Ok(ChunkPutOutcome::Committed(None));
+                            }
+                            let next_off = ack_end.saturating_add(1);
+                            if next_off > cur_offset && next_off <= range_end && partial_steps < 16 {
+                                debug!(
+                                    "{op}: partial 308 commit ({} -> {} / {}); continuing remaining chunk tail",
+                                    cur_offset, next_off, range_end
+                                );
+                                cur_offset = next_off;
+                                partial_steps += 1;
+                                continue;
+                            }
+                            anyhow!(
+                                "RETRYABLE:308:stalled resumable Range ack_end={ack_end} expected_end={range_end}"
+                            )
+                        } else {
+                            return Ok(ChunkPutOutcome::Committed(None));
+                        }
+                    } else if st == StatusCode::NOT_FOUND || st == StatusCode::GONE {
+                        let body = resp.text().await.unwrap_or_default();
+                        bail!("PERMANENT:{st}:resumable upload session expired: {body}");
+                    } else {
+                        match self.check_status(resp).await {
+                            Ok(ok_resp) => match ok_resp.json::<DriveFileEntry>().await {
+                                Ok(entry) => return Ok(ChunkPutOutcome::Committed(Some(entry))),
+                                Err(e) => e.into(),
+                            },
+                            Err(e) => e,
+                        }
+                    }
+                }
+                Err(e) => e.into(),
+            };
+
+            if abort_check() {
+                return Ok(ChunkPutOutcome::Aborted);
+            }
+
+            let msg = format!("{err:#}");
+            if msg.contains("QUOTA_EXCEEDED:") {
+                warn!("{op}: Google Drive daily quota exceeded; sleeping 30m before retry: {msg}");
+                for _ in 0..1800 {
+                    if abort_check() {
+                        return Ok(ChunkPutOutcome::Aborted);
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                continue;
+            }
+
+            attempt += 1;
+            if !is_retryable_error(&err, &msg) || attempt >= MAX_UPLOAD_CHUNK_ATTEMPTS {
+                return Err(err);
+            }
+
+            // Probe server-side committed offset before re-sending so timeouts that occurred
+            // after partial or full receipt resume cleanly on a fresh TCP connection.
+            match self.query_resumable_offset(upload_uri, encrypted_total).await {
+                Ok(ResumableProbe::Done(entry)) => {
+                    info!(
+                        "{op}: resumable status probe confirmed final chunk already committed (file_id={})",
+                        entry.id
+                    );
+                    return Ok(ChunkPutOutcome::Committed(Some(entry)));
+                }
+                Ok(ResumableProbe::NextOffset(next_off)) => {
+                    if next_off > range_end {
+                        debug!(
+                            "{op}: resumable status probe confirmed chunk {range_start}-{range_end} already committed (next={next_off})"
+                        );
+                        return Ok(ChunkPutOutcome::Committed(None));
+                    }
+                    if next_off > cur_offset && next_off <= range_end {
+                        info!(
+                            "{op}: resumable status probe advanced chunk offset {cur_offset} -> {next_off} (of {range_end})"
+                        );
+                        cur_offset = next_off;
+                    } else if next_off < range_start {
+                        bail!(
+                            "PERMANENT:resumable session offset regressed ({next_off} < {range_start}); restarting upload"
+                        );
+                    }
+                }
+                Ok(ResumableProbe::RestartSession) => {
+                    bail!(
+                        "PERMANENT:resumable upload session expired (404/410) during recovery probe"
+                    );
+                }
+                Err(probe_err) => {
+                    debug!("{op}: resumable offset probe failed ({probe_err:#}); retrying from {cur_offset}");
+                }
+            }
+
+            let jitter = (rand::random::<u64>() % 300) + 50;
+            warn!(
+                "{op}: transient error (attempt {attempt}/{MAX_UPLOAD_CHUNK_ATTEMPTS}), retrying from byte {cur_offset} in {}ms: {msg}",
+                backoff_ms + jitter
+            );
+            tokio::time::sleep(Duration::from_millis(backoff_ms + jitter)).await;
+            backoff_ms = (backoff_ms * 2).min(8_000);
+        }
     }
 
     async fn check_status(&self, resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -1289,5 +1510,112 @@ mod tests {
 
         let e_400 = anyhow::anyhow!("PERMANENT:400 Bad Request: invalid");
         assert!(!is_retryable_error(&e_400, &format!("{e_400:#}")));
+    }
+
+    #[test]
+    fn parses_resumable_range_end_headers() {
+        use super::{parse_resumable_range_end, UPLOAD_CHUNK_TIMEOUT};
+        assert_eq!(UPLOAD_CHUNK_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(parse_resumable_range_end("bytes=0-16777215"), Some(16_777_215));
+        assert_eq!(parse_resumable_range_end("bytes=0-0"), Some(0));
+        assert_eq!(parse_resumable_range_end(" bytes=0-262143 "), Some(262_143));
+        assert_eq!(parse_resumable_range_end("bytes=10-20"), None);
+        assert_eq!(parse_resumable_range_end("invalid"), None);
+    }
+
+    #[tokio::test]
+    async fn put_resumable_chunk_recovers_after_timeout_via_offset_probe() {
+        use super::{ChunkPutOutcome, GDriveClient};
+        use crate::state::StateStore;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ugz_gdrive_probe_{}_{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("rclone.conf");
+        std::fs::write(
+            &rc,
+            "[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"access_token\":\"tok\",\"token_type\":\"Bearer\",\"refresh_token\":\"rtok\",\"expiry\":\"2099-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let state = Arc::new(StateStore::open(&dir).unwrap());
+        let client = GDriveClient::from_rclone_conf(&rc, "gdrive", "test", 10, 0.0, 4.0, state)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+
+        // Simulated Google Drive resumable endpoint:
+        // Req 1 (PUT bytes 0-1023/1024): stalls silently to trigger chunk_timeout (150ms)
+        // Req 2 (PUT Content-Range: bytes */1024): replies 308 Range: bytes=0-511 (half received!)
+        // Req 3 (PUT bytes 512-1023/1024): verifies exact resumed Content-Range & replies 200 JSON
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = step_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = vec![0u8; 4096];
+                let r = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..r]).to_string();
+                match n {
+                    0 => {
+                        assert!(req_str.contains("content-range: bytes 0-1023/1024")
+                            || req_str.contains("Content-Range: bytes 0-1023/1024"));
+                        // Stall longer than the 150ms test chunk_timeout
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    1 => {
+                        assert!(req_str.to_ascii_lowercase().contains("content-range: bytes */1024"));
+                        let resp = "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-511\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    2 => {
+                        assert!(
+                            req_str
+                                .to_ascii_lowercase()
+                                .contains("content-range: bytes 512-1023/1024"),
+                            "expected resumed range 512-1023, got: {req_str}"
+                        );
+                        let body = r#"{"id":"fid_resumed","name":"z_test.enc","md5Checksum":"abc","size":"1024"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let payload = vec![0x42u8; 1024];
+        let uri = format!("http://{addr}/upload");
+        let outcome = client
+            .put_resumable_chunk_with_timeout(
+                "test_chunk",
+                &uri,
+                0,
+                1024,
+                &payload,
+                Duration::from_millis(150),
+                &|| false,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            ChunkPutOutcome::Committed(Some(entry)) => assert_eq!(entry.id, "fid_resumed"),
+            other => panic!("expected Committed(Some), got {other:?}"),
+        }
+        server.await.unwrap();
+        assert_eq!(step.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
