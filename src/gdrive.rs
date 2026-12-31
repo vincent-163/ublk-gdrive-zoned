@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -76,6 +76,8 @@ struct OAuthCreds {
     refresh_token: String,
     access_token: String,
     expiry: DateTime<Utc>,
+    conf_mtime: Option<SystemTime>,
+    auth_backoff_until: Option<Instant>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +204,8 @@ impl ReadTokenBucket {
 
 pub struct GDriveClient {
     http: Client,
+    rclone_conf: PathBuf,
+    remote_name: String,
     oauth: Mutex<OAuthCreds>,
     folder_ids: Mutex<HashMap<String, String>>,
     folder_create_lock: Mutex<()>,
@@ -222,7 +226,8 @@ impl GDriveClient {
         read_rate_burst: f64,
         state: Arc<StateStore>,
     ) -> Result<Self> {
-        let creds = parse_rclone_section(rclone_conf, remote_name)?;
+        let mut creds = parse_rclone_section(rclone_conf, remote_name)?;
+        creds.conf_mtime = fs::metadata(rclone_conf).and_then(|m| m.modified()).ok();
         // Use pooled HTTP/1.1 keep-alive connections: avoids HTTP/2 single-TCP
         // stream flow-control contention and cuts Google Drive Range-read TTFB
         // jitter dramatically (e.g. 151ms p50 vs 245ms HTTP/2 on US-East).
@@ -237,6 +242,8 @@ impl GDriveClient {
 
         Ok(Self {
             http,
+            rclone_conf: rclone_conf.to_path_buf(),
+            remote_name: remote_name.to_string(),
             oauth: Mutex::new(creds),
             folder_ids: Mutex::new(HashMap::new()),
             folder_create_lock: Mutex::new(()),
@@ -252,12 +259,57 @@ impl GDriveClient {
         self.read_limiter.stats()
     }
 
+    fn maybe_reload_rclone_creds(&self, guard: &mut OAuthCreds) -> bool {
+        let cur_mtime = fs::metadata(&self.rclone_conf)
+            .and_then(|m| m.modified())
+            .ok();
+        if cur_mtime.is_none() || cur_mtime == guard.conf_mtime {
+            return false;
+        }
+        match parse_rclone_section(&self.rclone_conf, &self.remote_name) {
+            Ok(mut fresh) => {
+                fresh.conf_mtime = cur_mtime;
+                fresh.auth_backoff_until = None;
+                info!(
+                    "reloaded Google Drive OAuth2 credentials from {} (remote={})",
+                    self.rclone_conf.display(),
+                    self.remote_name
+                );
+                *guard = fresh;
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "rclone.conf {} changed but failed to parse remote {}: {e:#}",
+                    self.rclone_conf.display(),
+                    self.remote_name
+                );
+                false
+            }
+        }
+    }
+
     async fn bearer_token(&self) -> Result<String> {
         let mut guard = self.oauth.lock().await;
+        // Hot-reload rclone.conf if operator updated it on disk (e.g. after re-auth)
+        let _ = self.maybe_reload_rclone_creds(&mut guard);
+
         let now = Utc::now();
         if guard.expiry > now + chrono::Duration::seconds(120) && !guard.access_token.is_empty() {
             return Ok(guard.access_token.clone());
         }
+
+        if let Some(until) = guard.auth_backoff_until {
+            if Instant::now() < until {
+                bail!(
+                    "OAuth2 refresh in backoff ({}s remaining; waiting for {} update)",
+                    until.saturating_duration_since(Instant::now()).as_secs(),
+                    self.rclone_conf.display()
+                );
+            }
+            guard.auth_backoff_until = None;
+        }
+
         debug!("refreshing Google Drive OAuth2 access token");
         let resp = self
             .http
@@ -274,11 +326,15 @@ impl GDriveClient {
         if !resp.status().is_success() {
             let st = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            if body.contains("invalid_grant") {
+                guard.auth_backoff_until = Some(Instant::now() + Duration::from_secs(60));
+            }
             bail!("OAuth2 refresh failed ({st}): {body}");
         }
         let parsed: TokenRefreshResp = resp.json().await?;
         guard.access_token = parsed.access_token.clone();
         guard.expiry = Utc::now() + chrono::Duration::seconds(parsed.expires_in);
+        guard.auth_backoff_until = None;
         Ok(guard.access_token.clone())
     }
 
@@ -1427,6 +1483,8 @@ fn parse_rclone_section(path: &Path, section: &str) -> Result<OAuthCreds> {
         refresh_token: tok.refresh_token,
         access_token: tok.access_token,
         expiry,
+        conf_mtime: None,
+        auth_backoff_until: None,
     })
 }
 
@@ -1616,6 +1674,45 @@ mod tests {
         }
         server.await.unwrap();
         assert_eq!(step.load(Ordering::SeqCst), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rclone_conf_hot_reloads_on_mtime_change() {
+        use super::GDriveClient;
+        use crate::state::StateStore;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ublk-gdrive-hotreload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("rclone.conf");
+        std::fs::write(
+            &rc,
+            "[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"access_token\":\"old_tok\",\"token_type\":\"Bearer\",\"refresh_token\":\"old_rtok\",\"expiry\":\"2099-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+        let state = Arc::new(StateStore::open(&dir).unwrap());
+        let client = GDriveClient::from_rclone_conf(&rc, "gdrive", "test", 10, 0.0, 4.0, state)
+            .unwrap();
+        assert_eq!(client.bearer_token().await.unwrap(), "old_tok");
+
+        // Simulate auth backoff + operator updating rclone.conf on disk
+        {
+            let mut g = client.oauth.lock().await;
+            g.auth_backoff_until = Some(Instant::now() + Duration::from_secs(60));
+            g.conf_mtime = Some(std::time::UNIX_EPOCH);
+        }
+        std::fs::write(
+            &rc,
+            "[gdrive]\ntype = drive\nclient_id = cid\nclient_secret = csec\ntoken = {\"access_token\":\"new_tok\",\"token_type\":\"Bearer\",\"refresh_token\":\"new_rtok\",\"expiry\":\"2099-01-01T00:00:00Z\"}\n",
+        )
+        .unwrap();
+
+        assert_eq!(client.bearer_token().await.unwrap(), "new_tok");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
